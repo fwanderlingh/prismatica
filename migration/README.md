@@ -21,6 +21,8 @@ migration/
   README.md
   prepare-destination.py
   migrate-server.py
+  serve-maintenance.py
+  maintenance.html
   server-migration.example.json
   server-migration.json          # private, ignored by Git
 ```
@@ -55,6 +57,11 @@ application and data paths on both machines.
 [`prepare-destination.py`](prepare-destination.py) installs the destination's
 system requirements separately. Both scripts default to a plan and require
 `--execute` for changes.
+
+[`serve-maintenance.py`](serve-maintenance.py) optionally serves the self-contained
+[`maintenance.html`](maintenance.html) while Next.js is stopped. It also defaults
+to a plan; `--execute` starts the HTTP listener. See
+[the static maintenance instructions](#optional-static-maintenance-page).
 
 `node_modules`, `.next`, TypeScript build cache, and workspace agent directories
 `.agents`, `.codex`, `.aws` are excluded. Dependencies and the production build
@@ -278,6 +285,86 @@ Confirm npm/Next.js has exited before exporting. Recheck the pane rather than
 relying on a PID saved in advance. Do not kill the entire tmux server, which may
 host unrelated sessions.
 
+### Optional static maintenance page
+
+For a deployment accessed directly over HTTP, a small Python server can keep a
+maintenance page available while Next.js, PostgreSQL or MinIO is unavailable.
+It uses Python 3.8+ and the standard library; no package installation is needed.
+The old PC must stay powered on, connected and reachable at the existing website
+address. A whole-PC shutdown or the final IP handover still interrupts access.
+
+Preview from the repository root, even while the app is running:
+
+```bash
+python3 migration/serve-maintenance.py --bind 0.0.0.0 --port 3000
+```
+
+After stopping Next.js and disabling anything that would restart it, open a
+dedicated tmux session as the app user:
+
+```bash
+tmux new -s prismatica-maintenance
+python3 migration/serve-maintenance.py --bind 0.0.0.0 --port 3000 --execute
+```
+
+Use the **same port visitors normally use**. Port `3000` matches the direct
+Next.js launch in the main README. The listener refuses to start if that port is
+still occupied; it does not stop the application or choose another port.
+The helper serves plain HTTP. An existing HTTPS URL requires a TLS listener
+with the appropriate certificate to remain in front of it.
+
+Add a custom message with `--message`, quoting the text as a single argument:
+
+```bash
+python3 migration/serve-maintenance.py --port 3000 \
+  --message 'We are moving PRISMATICA to a new server. Please check again later.' \
+  --execute
+```
+
+The message appears below the standard maintenance notice. It is displayed as
+plain text, with line breaks preserved; HTML is escaped. Omitting `--message`
+keeps the standard notice alone. It can be combined with `--ends-at`.
+
+Optionally add an estimated return time to the startup command:
+
+```text
+--ends-at '2027-01-15T18:00:00+01:00'
+```
+
+Replace the example with your estimate and its timezone offset. The page shows
+the time as `dd/mm/yyyy` with a 24-hour clock in the visitor's timezone, with a
+UTC fallback when JavaScript is unavailable. Omitting `--ends-at` hides the
+estimate. This estimate is independent of the app's saved maintenance settings;
+pass it explicitly. Passing the estimated time never reopens the app.
+
+Once the page is online, detach with **Ctrl+B**, then **D**, and continue the
+export in another shell. Keep this dedicated process out of `app_units` and
+running during export and restore. The migration script stops only its configured
+units; the static helper does not read or write application data.
+
+All website GET/HEAD paths show the same page, including existing project links.
+`/api` and `/api/*` return a JSON maintenance response. Both use **HTTP 503**,
+`Retry-After: 300` (configurable with `--retry-after`) and `Cache-Control: no-store`.
+API write requests also return 503. The helper serves only the page loaded at
+startup, regardless of the requested path; it has no file-browsing endpoint.
+See the [Python HTTP server documentation](https://docs.python.org/3.12/library/http.server.html)
+for the standard-library HTTP handler used by this helper.
+
+Check from another computer using the documentation address:
+
+```bash
+curl -i http://192.0.2.30:3000/
+curl -i http://192.0.2.30:3000/projects/example
+curl -i http://192.0.2.30:3000/api/me
+```
+
+Before releasing the old PC's final IP, attach with
+`tmux attach -t prismatica-maintenance` and press **Ctrl+C** in that session.
+Next.js and this helper cannot listen on the same address/port simultaneously.
+For rollback, stop the helper before restarting the old application.
+
+### Export the frozen source
+
 The flag `--writers-stopped` acknowledges those manual steps. The script then
 stops the configured system services itself, with the app first, followed by
 MinIO and Caddy. PostgreSQL stays running so `pg_dump` can export the database.
@@ -291,7 +378,8 @@ sudo python3 migration/migrate-server.py export \
   --execute --writers-stopped
 ```
 
-Do not restart the source or reboot it during the migration. A failure after
+Keep the source application stopped and do not reboot the old PC during the
+migration. A failure after
 stopping begins leaves services stopped and any partial bundle in place for
 inspection. A complete export ends with `Backup complete` and a verified
 `manifest.json`. Fix the issue and use a **new** bundle directory if another
@@ -475,7 +563,8 @@ configuration: interface name, subnet prefix, gateway and network policy are
 machine-specific. Use the actual addresses from your private configuration.
 
 1. Keep all source app/MinIO/proxy services stopped and disable their automatic
-   startup. Stop any remaining process-manager hooks. Power off or disconnect
+   startup. Stop any remaining process-manager hooks and the optional standalone
+   maintenance server. Power off or disconnect
    the old PC, or give it a different management address. **It must release
    the final IP before the new PC claims it.**
 2. Change the new PC from its staging IP to its final IP using the correct subnet,

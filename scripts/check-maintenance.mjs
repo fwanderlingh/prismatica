@@ -54,7 +54,7 @@ try {
 
   const store = require(path.join(out, 'lib/serverStore.js'));
   const maintenance = require(path.join(out, 'lib/serverMaintenance.js'));
-  const { formatMaintenanceEnd } = require(path.join(out, 'lib/maintenance.js'));
+  const { formatMaintenanceEnd, maintenanceDateInput, parseMaintenanceDateInput } = require(path.join(out, 'lib/maintenance.js'));
   const auth = require(path.join(out, 'lib/serverAuth.js'));
   const { proxy } = require(path.join(out, 'proxy.js'));
   const { NextRequest } = require('next/server');
@@ -89,6 +89,29 @@ try {
   }
   const future = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
   assert.match(formatMaintenanceEnd('2026-12-01T23:30:00Z', 'Europe/Rome'), /2 December 2026/, 'return dates respect the visitor timezone across midnight');
+  const previousTimeZone = process.env.TZ;
+  try {
+    for (const [timeZone, expected] of [
+      ['Europe/Rome', '02/12/2026 00:30'],
+      ['America/Los_Angeles', '01/12/2026 15:30'],
+      ['UTC', '01/12/2026 23:30']
+    ]) {
+      process.env.TZ = timeZone;
+      assert.equal(maintenanceDateInput('2026-12-01T23:30:00Z'), expected, 'input always displays day/month/year and a 24-hour time');
+      assert.equal(parseMaintenanceDateInput(expected)?.toISOString(), '2026-12-01T23:30:00.000Z', 'European input preserves the administrator’s local timezone');
+    }
+    process.env.TZ = 'Europe/Rome';
+    assert.equal(parseMaintenanceDateInput('03/04/2027 18:05')?.getMonth(), 3, 'ambiguous dates are parsed day-first');
+    assert.equal(parseMaintenanceDateInput('29/02/2028 18:05')?.getDate(), 29, 'leap days are accepted in leap years');
+    assert.equal(parseMaintenanceDateInput('01/01/0099 18:05')?.getFullYear(), 99, 'years below 100 are not remapped to the twentieth century');
+    for (const invalid of ['', '2026-12-01T23:30', '12/31/2026 23:30', '31/04/2027 18:05', '29/02/2027 18:05',
+      '00/12/2026 18:05', '01/00/2026 18:05', '01/12/0000 18:05', '01/12/2026 24:00', '01/12/2026 23:60', '28/03/2027 02:30']) {
+      assert.equal(parseMaintenanceDateInput(invalid), null, `${invalid} must not silently roll over to another date or time`);
+    }
+  } finally {
+    if (previousTimeZone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTimeZone;
+  }
   assert.deepEqual(await maintenance.getMaintenanceSettings(), { enabled: false, endsAt: null });
   assert.equal((await proxy(request('/dashboard'))).headers.get('x-middleware-next'), '1');
   assert.equal((await adminRoute.GET()).status, 401);
@@ -160,6 +183,10 @@ try {
 
   const React = require('react');
   const { renderToStaticMarkup } = require('react-dom/server');
+  const { MaintenanceDateTimeInput } = require(path.join(out, 'components/maintenance-date-time-input.js'));
+  const inputHtml = renderToStaticMarkup(React.createElement(MaintenanceDateTimeInput, { value: '03/04/2027 18:05', disabled: false, onChange() {} }));
+  assert.match(inputHtml, /value="03\/04\/2027 18:05"/, 'the visible input keeps European formatting regardless of browser settings');
+  assert.match(inputHtml, /Choose expected end date/, 'a calendar picker remains available');
   const { MaintenancePage } = require(path.join(out, 'components/maintenance-page.js'));
   const html = renderToStaticMarkup(React.createElement(MaintenancePage, { endsAt: future }));
   assert.match(html, /We’ll be back soon/);

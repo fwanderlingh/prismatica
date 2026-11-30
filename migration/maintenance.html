@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, nofollow">
+    <meta name="color-scheme" content="light">
+    <title>Maintenance · PRISMATICA</title>
+    <style>
+      :root { color-scheme: only light; font-family: system-ui, sans-serif; color: #172126; background: #f5f7f8; }
+      * { box-sizing: border-box; }
+      body { display: grid; place-items: center; min-height: 100vh; min-height: 100svh; margin: 0; padding: 24px; }
+      main { width: min(100%, 520px); padding: clamp(24px, 6vw, 44px); border: 1px solid #d9e1e5; border-radius: 12px; background: #fff; box-shadow: 0 18px 50px #1e2d370d; }
+      .brand { margin: 0 0 32px; color: #167d7f; font-size: .85rem; font-weight: 800; letter-spacing: .12em; }
+      h1 { margin: 0 0 16px; font-size: clamp(1.8rem, 6vw, 2.25rem); line-height: 1.2; }
+      p { color: #435059; line-height: 1.65; }
+      .customMessage { white-space: pre-line; overflow-wrap: anywhere; }
+      .customMessage, .estimate { margin: 24px 0; padding: 16px; border: 1px solid #b9d9d7; border-radius: 8px; background: #f4fbfa; }
+      .estimate strong, time { display: block; }
+      .estimate small { display: block; margin-top: 8px; }
+      a { display: inline-block; margin-top: 16px; padding: 11px 18px; border-radius: 8px; background: #167d7f; color: #fff; font-weight: 700; text-decoration: none; }
+      a:hover { background: #0f696b; }
+      a:focus-visible { outline: 3px solid #167d7f; outline-offset: 3px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="brand">PRISMATICA</p>
+      <h1>We’ll be back soon</h1>
+      <p>PRISMATICA is temporarily unavailable for planned maintenance.
+        Thank you for your patience. Please check again shortly.</p>
+      <!-- CUSTOM_MESSAGE -->
+      <!-- EXPECTED_RETURN -->
+      <a href="/">Try again</a>
+    </main>
+    <script>
+      const expectedReturn = document.querySelector("time[datetime]");
+      if (expectedReturn) {
+        try {
+          expectedReturn.textContent = new Intl.DateTimeFormat("en-GB", {
+            day: "2-digit", month: "2-digit", year: "numeric",
+            hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short"
+          }).format(new Date(expectedReturn.dateTime));
+        } catch (_) { /* Keep the UTC fallback if local formatting is unavailable. */ }
+      }
+    </script>
+  </body>
+</html>

@@ -1231,6 +1231,70 @@ h3 {
   flex-wrap: wrap;
 }
 
+.maintenanceDateField {
+  display: grid;
+  gap: calc(7px * var(--ui-scale));
+}
+
+.maintenanceDateInput {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: calc(7px * var(--ui-scale));
+}
+
+.maintenanceCalendar {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 5;
+  width: min(100%, 320px);
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.maintenanceCalendarHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.maintenanceCalendarHeader .ghostButton {
+  padding: 6px;
+}
+
+.maintenanceCalendarDays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+  text-align: center;
+}
+
+.maintenanceCalendarDays > span {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.maintenanceCalendarDays > button {
+  min-height: 34px;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.maintenanceCalendarDays > button:hover,
+.maintenanceCalendarDays > button[aria-pressed="true"] {
+  border-color: var(--teal);
+  background: var(--teal-soft);
+}
+
 .authTabs {
   width: 100%;
 }

@@ -555,7 +555,9 @@ sudo systemctl reload caddy
 ### Maintenance mode
 
 Administrators can open **Maintenance Mode** (`/admin/maintenance`), choose an
-expected end date and time, and select **Start maintenance**. Visitors and signed-in
+expected end date and time in `dd/mm/yyyy HH:mm` format (24-hour time, in the
+administrator's timezone), and select **Start maintenance**. The calendar starts
+on Monday. Visitors and signed-in
 regular users are then sent to `/maintenance`, which displays the estimated return
 time in their own timezone. Existing tabs check for changes every 30 seconds;
 non-admin API requests receive HTTP 503 with `Retry-After` and cannot change data.
@@ -564,6 +566,10 @@ Administrators retain access to the site and can sign in through the link on the
 maintenance page. Use **Update end date** to change the estimate or **Stop maintenance**
 to reopen immediately. Reaching the displayed date does not automatically reopen
 the site. Open maintenance pages return to the dashboard after maintenance stops.
+
+While Next.js itself is stopped, the migration folder provides a
+[standalone static maintenance page](migration/README.md#optional-static-maintenance-page)
+that can use the same HTTP port. The PC hosting it must remain online.
 
 Maintenance settings persist across restarts: PostgreSQL mode uses the
 `website_maintenance` table; JSON mode uses a companion file at

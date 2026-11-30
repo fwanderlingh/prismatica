@@ -2,7 +2,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import { AlertTriangle, Check, Clock, Power, RefreshCw, Wrench } from "lucide-react";
 import { SectionTitle, StatusRow } from "@/components/prisma-review-ui";
 import { MaintenanceNotice } from "@/components/maintenance-notice";
-import { formatMaintenanceEnd, maintenanceDateInput, type MaintenanceSettings } from "@/lib/maintenance";
+import { MaintenanceDateTimeInput } from "@/components/maintenance-date-time-input";
+import { formatMaintenanceEnd, maintenanceDateInput, parseMaintenanceDateInput, type MaintenanceSettings } from "@/lib/maintenance";
 
 export function MaintenanceSection() {
   const [settings, setSettings] = useState<MaintenanceSettings | null>(null);
@@ -38,8 +39,12 @@ export function MaintenanceSection() {
   async function update(enabled: boolean) {
     setError("");
     setMessage("");
-    const date = new Date(endsAt);
-    if (enabled && (!endsAt || !Number.isFinite(date.getTime()) || date.getTime() <= Date.now())) {
+    const date = parseMaintenanceDateInput(endsAt);
+    if (enabled && !date) {
+      setError("Enter a valid date and time in dd/mm/yyyy HH:mm format (24-hour time).");
+      return;
+    }
+    if (enabled && date && date.getTime() <= Date.now()) {
       setError("Choose an expected end date and time in the future.");
       return;
     }
@@ -48,7 +53,7 @@ export function MaintenanceSection() {
       const response = await fetch("/api/admin/maintenance", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled, ...(enabled ? { endsAt: date.toISOString() } : {}) })
+        body: JSON.stringify({ enabled, ...(enabled && date ? { endsAt: date.toISOString() } : {}) })
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Maintenance settings could not be saved.");
@@ -66,7 +71,7 @@ export function MaintenanceSection() {
     void update(true);
   }
 
-  const previewDate = endsAt && Number.isFinite(new Date(endsAt).getTime()) ? new Date(endsAt).toISOString() : null;
+  const previewDate = parseMaintenanceDateInput(endsAt)?.toISOString() ?? null;
   const disabled = loading || Boolean(pending) || !settings;
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -89,11 +94,11 @@ export function MaintenanceSection() {
           </div>
           <p>During maintenance, visitors and regular users see the information page. Administrators can still sign in and use the site.</p>
           <form className="inviteForm" onSubmit={submit}>
-            <label htmlFor="maintenance-ends-at">
-              <span>Expected end date and time</span>
-              <input id="maintenance-ends-at" type="datetime-local" required value={endsAt} disabled={disabled} onChange={event => { setEndsAt(event.target.value); setMessage(""); }} aria-describedby="maintenance-timezone" />
-              <small id="maintenance-timezone">Your timezone: {timeZone}. Visitors see this time in their own timezone.</small>
-            </label>
+            <div className="maintenanceDateField">
+              <label htmlFor="maintenance-ends-at"><span>Expected end date and time</span></label>
+              <MaintenanceDateTimeInput value={endsAt} disabled={disabled} onChange={value => { setEndsAt(value); setMessage(""); }} />
+              <small id="maintenance-timezone">Format: dd/mm/yyyy HH:mm (24-hour time). Your timezone: {timeZone}. Visitors see this time in their own timezone.</small>
+            </div>
             <div className="buttonRow">
               <button type="submit" className="primaryButton" disabled={disabled}>
                 {pending === "save" ? <span className="inlineSpinner" aria-hidden="true" /> : <Clock size={17} />}
