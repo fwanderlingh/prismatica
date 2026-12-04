@@ -5825,3 +5825,51 @@ button:disabled {
     transition: none;
   }
 }
+
+.temporaryPasswordDialog {
+  width: min(480px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  margin: auto;
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.temporaryPasswordDialog::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.temporaryPasswordDialog h2 {
+  margin-top: 0;
+}
+
+.temporaryPasswordDialog p {
+  line-height: 1.5;
+}
+
+.temporaryPasswordRecipient {
+  overflow-wrap: anywhere;
+}
+
+.temporaryPasswordDialog label {
+  display: grid;
+  gap: 8px;
+}
+
+.temporaryPasswordDialog input {
+  width: 100%;
+  min-width: 0;
+  font-family: monospace;
+  font-size: 1.2rem;
+}
+
+.temporaryPasswordActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px;
+}

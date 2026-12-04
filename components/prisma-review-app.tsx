@@ -116,6 +116,7 @@ import { ProfileSection, type ProfileSaveAction } from "./review-sections/profil
 import { NewProjectSection, type NewProjectInviteDraft } from "./review-sections/new-project-section";
 import { useNewProjectState, type NewProjectForm } from "./use-new-project-state";
 import { useAuthState } from "./use-auth-state";
+import { TemporaryPasswordDialog, type TemporaryPasswordNotice } from "./temporary-password-dialog";
 
 type NavItem = {
   key: ViewKey;
@@ -588,6 +589,14 @@ export function PrismaReviewApp() {
   const [currentUserId, setCurrentUserId] = useState(guestUser.id);
   const [selectedProjectId, setSelectedProjectId] = useState(() => requestedProjectId ?? reviewProjects[0].id);
   const [teamUserSearch, setTeamUserSearch] = useState("");
+  const [temporaryPasswordNotices, setTemporaryPasswordNotices] = useState<TemporaryPasswordNotice[]>([]);
+
+  function showTemporaryPassword(payload: AppMutationPayload, user: { name: string; email: string }, reason: TemporaryPasswordNotice["reason"] = "created") {
+    if (!payload.temporaryPassword) return;
+    const notice = { ...user, password: payload.temporaryPassword, reason };
+    setTemporaryPasswordNotices((previous) => [...previous, notice]);
+  }
+
   const [inviteForm, setInviteForm] = useState({
     name: "",
     email: "",
@@ -2111,8 +2120,9 @@ export function PrismaReviewApp() {
         })
       });
       applyAppState(payload);
+      showTemporaryPassword(payload, { name, email });
       setInviteForm({ name: "", email: "", title: "Reviewer" });
-      setTeamFeedback({ status: "success", message: payload.message ?? `${name} invited to ${selectedProject.title}.` });
+      setTeamFeedback({ status: "success", message: payload.temporaryPassword ? `${name} invited to ${selectedProject.title}.` : payload.message ?? `${name} invited to ${selectedProject.title}.` });
     } catch (error) {
       setTeamFeedback({ status: "error", message: getErrorMessage(error) });
     } finally {
@@ -2257,6 +2267,7 @@ export function PrismaReviewApp() {
               body: JSON.stringify(invite)
             });
             applyAppState(invitePayload);
+            showTemporaryPassword(invitePayload, invite);
             sentInvites += 1;
           } catch (error) {
             failedInvites.push(`${invite.email}: ${getErrorMessage(error)}`);
@@ -2857,7 +2868,8 @@ export function PrismaReviewApp() {
         method: "POST"
       });
       applyAppState(payload);
-      setAdminDirectoryMessage(`Temporary password for ${user.name}: ${payload.temporaryPassword ?? "not returned"}`);
+      showTemporaryPassword(payload, user, "reset");
+      setAdminDirectoryMessage(`Temporary password generated for ${user.name}.`);
     } catch (error) {
       setAdminDirectoryMessage(getErrorMessage(error));
     } finally {
@@ -2915,12 +2927,13 @@ export function PrismaReviewApp() {
         body: JSON.stringify(adminCreateUserForm)
       });
       applyAppState(payload);
+      showTemporaryPassword(payload, adminCreateUserForm);
       setAdminCreateUserForm((previous) => ({
         ...previous,
         name: "",
         email: ""
       }));
-      setAdminCreateUserMessage(payload.message ?? "User account created.");
+      setAdminCreateUserMessage("User account created.");
     } catch (error) {
       setAdminCreateUserMessage(getErrorMessage(error));
     } finally {
@@ -4299,6 +4312,13 @@ export function PrismaReviewApp() {
       >
         {renderActiveView()}
       </AppShell>
+      {temporaryPasswordNotices[0] ? (
+        <TemporaryPasswordDialog
+          key={`${temporaryPasswordNotices[0].email}:${temporaryPasswordNotices[0].password}`}
+          notice={temporaryPasswordNotices[0]}
+          onAcknowledge={() => setTemporaryPasswordNotices((previous) => previous.slice(1))}
+        />
+      ) : null}
     </NavigationProvider>
     </StudyDoiEditContext.Provider>
   );

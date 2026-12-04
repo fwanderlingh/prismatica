@@ -510,6 +510,7 @@ export function SettingsSection({
           </div>
 
           <form className="inviteForm" onSubmit={inviteUserToProject}>
+            <p className="subtle">If this person does not have an account, inviting them creates one. Copy the temporary password shown afterward and send it to them.</p>
             <label>
               <span>Invite name</span>
               <input value={inviteForm.name} onChange={(event) => onInviteNameChange(event.target.value)} disabled={!canManageProject || isInvitingProjectUser || Boolean(teamAddPendingUserId)} />

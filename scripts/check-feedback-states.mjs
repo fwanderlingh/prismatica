@@ -125,15 +125,16 @@ try {
     return { promise, resolve, reject };
   }
   function inviteHarness(inviteForm = { name: "New Reviewer", email: "new@example.org", title: "Reviewer" }) {
-    const request = deferred(), feedback = [], pending = [], calls = [], applied = [], forms = [];
+    const request = deferred(), feedback = [], pending = [], calls = [], applied = [], forms = [], notices = [];
     const invite = handler("inviteUserToProject", {
       selectedProject, inviteForm, users: [{ id: "existing-user", name: "Existing Reviewer", email: "existing@example.org" }],
       setTeamFeedback: value => feedback.push(value), setIsInvitingProjectUser: value => pending.push(value),
       apiRequest: (...args) => { calls.push(args); return request.promise; },
       applyAppState: value => applied.push(value), setInviteForm: value => forms.push(value),
+      showTemporaryPassword: (...args) => notices.push(args),
       getErrorMessage: error => error.message
     });
-    return { invite, request, feedback, pending, calls, applied, forms };
+    return { invite, request, feedback, pending, calls, applied, forms, notices };
   }
   for (const inviteForm of [
     { name: " ", email: "new@example.org", title: "Reviewer" },
@@ -164,6 +165,15 @@ try {
       assert.equal(test.forms.length, fails ? 0 : 1, "a failed invitation keeps the form values");
     });
   }
+  await check("new invitation credentials go to the modal rather than inline feedback", async () => {
+    const test = inviteHarness(), running = test.invite(event);
+    const payload = { temporaryPassword: "unique-temp-secret", message: "Invited. Temporary password: unique-temp-secret" };
+    test.request.resolve(payload);
+    await running;
+    assert.equal(test.feedback.at(-1)?.status, "success");
+    assert.ok(!test.feedback.at(-1).message.includes(payload.temporaryPassword));
+    assert.deepEqual(test.notices, [[payload, { name: "New Reviewer", email: "new@example.org" }]]);
+  });
   for (const fails of [false, true]) {
     await check(`import review stays pending until ${fails ? "failure" : "success"}`, async () => {
       const request = deferred(), feedback = [], pending = [], calls = [];

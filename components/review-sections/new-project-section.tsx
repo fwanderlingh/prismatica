@@ -233,6 +233,7 @@ export function NewProjectSection({
                   onQueueInvite();
                 }}
               >
+                <p className="subtle">When you create this review, people without an account will get a new account. Copy each temporary password shown afterward and send it to the person.</p>
                 <label>
                   <span>Name</span>
                   <input value={inviteDraft.name} onChange={(event) => onInviteNameChange(event.target.value)} placeholder="Reviewer name" />
