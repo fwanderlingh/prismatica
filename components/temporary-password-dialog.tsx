@@ -14,6 +14,7 @@ export function TemporaryPasswordDialog({ notice, onAcknowledge }: {
   onAcknowledge: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
   const [copyStatus, setCopyStatus] = useState("");
 
   useEffect(() => {
@@ -24,11 +25,30 @@ export function TemporaryPasswordDialog({ notice, onAcknowledge }: {
 
   async function copyPassword() {
     try {
-      await navigator.clipboard.writeText(notice.password);
-      setCopyStatus("Password copied.");
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(notice.password);
+        setCopyStatus("Password copied.");
+        return;
+      }
     } catch {
-      setCopyStatus("Select the password above and copy it manually.");
+      // Try copying the selected field when the Clipboard API is unavailable or denied.
     }
+
+    try {
+      const input = passwordRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+        input.setSelectionRange(0, input.value.length);
+        if (document.execCommand("copy")) {
+          setCopyStatus("Password copied.");
+          return;
+        }
+      }
+    } catch {
+      // Keep the password selected for manual copying if both methods fail.
+    }
+    setCopyStatus("Your browser could not copy the password. Select it above and copy it manually.");
   }
 
   return (
@@ -41,15 +61,15 @@ export function TemporaryPasswordDialog({ notice, onAcknowledge }: {
     >
       <h2 id="temporaryPasswordTitle">{notice.reason === "created" ? "New account created" : "Password reset"}</h2>
       <p className="temporaryPasswordRecipient"><strong>{notice.name}</strong><br />{notice.email}</p>
-      <p id="temporaryPasswordInstructions"><strong>Important: copy this temporary password and send it to the user.</strong> It will no longer be shown after you click OK.</p>
+      <p id="temporaryPasswordInstructions" className="temporaryPasswordWarning"><strong>Important: copy this temporary password and send it to the user.</strong> It will no longer be shown after you click OK.</p>
       <label>
         <span>Temporary password</span>
-        <input readOnly value={notice.password} autoFocus onFocus={(event) => event.currentTarget.select()} />
+        <input ref={passwordRef} readOnly value={notice.password} autoFocus onFocus={(event) => event.currentTarget.select()} />
       </label>
-      <p role="status">{copyStatus}</p>
+      <p className="temporaryPasswordCopyStatus" role="status">{copyStatus}</p>
       <div className="temporaryPasswordActions">
-        <button type="button" className="ghostButton" onClick={copyPassword}>Copy password</button>
-        <button type="button" className="primaryButton" onClick={onAcknowledge}>OK</button>
+        <button type="button" className="primaryButton" onClick={copyPassword}>Copy password</button>
+        <button type="button" className="ghostButton" onClick={onAcknowledge}>OK</button>
       </div>
     </dialog>
   );

@@ -5844,19 +5844,31 @@ button:disabled {
 }
 
 .temporaryPasswordDialog h2 {
-  margin-top: 0;
+  margin: 0 0 8px;
 }
 
 .temporaryPasswordDialog p {
+  margin: 0;
   line-height: 1.5;
 }
 
-.temporaryPasswordRecipient {
+.temporaryPasswordDialog .temporaryPasswordRecipient {
+  margin-bottom: 20px;
   overflow-wrap: anywhere;
+}
+
+.temporaryPasswordDialog .temporaryPasswordWarning {
+  margin-bottom: 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--toast-warning-border);
+  border-radius: var(--radius);
+  background: var(--toast-warning-bg);
+  color: var(--toast-warning-text);
 }
 
 .temporaryPasswordDialog label {
   display: grid;
+  margin: 0;
   gap: 8px;
 }
 
@@ -5867,9 +5879,24 @@ button:disabled {
   font-size: 1.2rem;
 }
 
+.temporaryPasswordDialog .temporaryPasswordCopyStatus:not(:empty) {
+  margin-top: 12px;
+}
+
 .temporaryPasswordActions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
+  margin-top: 24px;
   gap: 12px;
+}
+
+.temporaryPasswordActions button {
+  min-height: 44px;
+  padding: 12px 18px;
+}
+
+.temporaryPasswordActions .primaryButton {
+  min-width: 80px;
 }
