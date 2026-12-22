@@ -392,8 +392,12 @@ function defaultState() {
   };
 }
 
-async function readRows(client, tableName) {
-  const result = await client.query(`SELECT payload::text AS payload FROM ${tableName} ORDER BY position ASC`);
+async function readRows(client, tableName, projectIds) {
+  const projectExpression = tableName === "review_dedup_candidates"
+    ? "COALESCE(payload->>'projectId', payload->'recordA'->>'projectId', payload->'recordB'->>'projectId', 'demo-review')"
+    : "payload->>'projectId'";
+  const filter = projectIds ? ` WHERE ${projectExpression} = ANY($1::text[])` : "";
+  const result = await client.query(`SELECT payload::text AS payload FROM ${tableName}${filter} ORDER BY position ASC`, projectIds ? [projectIds] : []);
   return result.rows.map((row) => JSON.parse(row.payload));
 }
 
@@ -408,7 +412,7 @@ function readJsonObject(value) {
   return null;
 }
 
-async function readProjects(client) {
+async function readProjects(client, projectIds) {
   const result = await client.query(
     `
       SELECT
@@ -420,8 +424,9 @@ async function readProjects(client) {
         records_total, records_screened, conflicts, studies_included,
         payload
       FROM review_projects
+      ${projectIds ? "WHERE id = ANY($1::text[])" : ""}
       ORDER BY position ASC
-    `
+    `, projectIds ? [projectIds] : []
   );
 
   return result.rows.map((row) => {
@@ -458,7 +463,7 @@ async function readProjects(client) {
   });
 }
 
-async function readStudies(client) {
+async function readStudies(client, projectIds) {
   const result = await client.query(
     `
       SELECT
@@ -466,8 +471,9 @@ async function readStudies(client) {
         title, abstract, authors, journal, year, doi, source, stage,
         keywords, raw_citation, parser_warnings, payload
       FROM review_studies
+      ${projectIds ? "WHERE COALESCE(project_id, payload->>'projectId') = ANY($1::text[])" : ""}
       ORDER BY position ASC
-    `
+    `, projectIds ? [projectIds] : []
   );
 
   return result.rows.map((row) => {
@@ -499,7 +505,7 @@ async function readStudies(client) {
   });
 }
 
-async function readReports(client) {
+async function readReports(client, projectIds) {
   const result = await client.query(
     `
       SELECT
@@ -509,8 +515,9 @@ async function readReports(client) {
         full_text_status, full_text_status_label, full_text_vote_count, full_text_required_votes,
         is_pdf_validated, validation_notes, notes, payload
       FROM review_reports
+      ${projectIds ? "WHERE COALESCE(project_id, payload->>'projectId') = ANY($1::text[])" : ""}
       ORDER BY position ASC
-    `
+    `, projectIds ? [projectIds] : []
   );
 
   return result.rows.map((row) => {
@@ -541,11 +548,13 @@ async function readReports(client) {
   });
 }
 
-async function readRelationalState(client) {
+async function readRelationalState(client, projectIds) {
   const usersResult = await client.query(
     `
       SELECT id, name, email, is_admin, initials, organization, title, timezone,
-             avatar_color, website_theme, website_palette, website_width, password_hash, password_salt, created_at, updated_at, email_auth
+             avatar_color, website_theme, website_palette, website_width,
+             ${projectIds ? "'redacted'::text AS password_hash, 'redacted'::text AS password_salt" : "password_hash, password_salt"},
+             created_at, updated_at, ${projectIds ? "'{}'::jsonb AS email_auth" : "email_auth"}
       FROM app_users
       ORDER BY created_at ASC, id ASC
     `
@@ -570,24 +579,28 @@ async function readRelationalState(client) {
     `
   );
 
-  const projects = await readProjects(client);
-  const imports = await readRows(client, "import_batches");
-  const studies = await readStudies(client);
-  const reports = await readReports(client);
-  const extractionTemplates = await readRows(client, "review_extraction_templates");
-  const extractionResponses = await readRows(client, "review_extraction_responses");
-  const extractionConsensus = await readRows(client, "review_extraction_consensus");
-  const decisions = await readRows(client, "review_decisions");
-  const checkoutRows = await client.query("SELECT payload FROM review_screening_checkouts ORDER BY project_id ASC");
+  const projects = await readProjects(client, projectIds);
+  const imports = await readRows(client, "import_batches", projectIds);
+  const studies = await readStudies(client, projectIds);
+  const reports = await readReports(client, projectIds);
+  const extractionTemplates = await readRows(client, "review_extraction_templates", projectIds);
+  const extractionResponses = await readRows(client, "review_extraction_responses", projectIds);
+  const extractionConsensus = await readRows(client, "review_extraction_consensus", projectIds);
+  const decisions = await readRows(client, "review_decisions", projectIds);
+  const checkoutRows = await client.query(
+    `SELECT payload FROM review_screening_checkouts ${projectIds ? "WHERE project_id = ANY($1::text[])" : ""} ORDER BY project_id ASC`,
+    projectIds ? [projectIds] : []
+  );
   const screeningCheckouts = checkoutRows.rows.flatMap((row) => asArray(row.payload));
   const auditLimit = normalizeAuditHistoryLimit(reviewSettingsResult.rows[0]?.audit_history_limit);
   const eventRows = await client.query(
     `${rankedWorkflowEventsSql()}
      SELECT payload::text AS payload FROM ranked_events WHERE project_rank <= $1
-     ORDER BY payload->>'time' DESC, position ASC, id ASC`, [auditLimit]
+     ${projectIds ? "AND (project_owner_id = ANY($2::text[]) OR (project_owner_id = '' AND 'demo-review' = ANY($2::text[])))" : ""}
+     ORDER BY payload->>'time' DESC, position ASC, id ASC`, projectIds ? [auditLimit, projectIds] : [auditLimit]
   );
   const events = eventRows.rows.map((row) => JSON.parse(row.payload));
-  const dedupCandidates = await readRows(client, "review_dedup_candidates");
+  const dedupCandidates = await readRows(client, "review_dedup_candidates", projectIds);
 
   const hasRelationalState =
     usersResult.rowCount > 0 ||
@@ -652,6 +665,50 @@ async function readRelationalState(client) {
     events,
     dedupCandidates
   };
+}
+
+async function readAuthAccount(client, action, identifier, excludedUserIds) {
+  const accountColumns = action === "read-login-account"
+    ? `'id', id, 'passwordHash', password_hash, 'passwordSalt', password_salt,
+       'emailAuth', jsonb_build_object('verificationRequired', email_auth->'verificationRequired')`
+    : `'isAdmin', is_admin, 'emailAuth', jsonb_build_object(
+         'verificationRequired', email_auth->'verificationRequired', 'sessionVersion', email_auth->'sessionVersion')`;
+  const condition = action === "read-login-account" ? "lower(email) = $1" : "id = $1";
+  const result = await client.query(`
+    WITH first_admin AS (
+      SELECT email FROM app_users WHERE is_admin AND id <> ALL($2::text[])
+      ORDER BY created_at ASC, id ASC LIMIT 1
+    )
+    SELECT COALESCE((SELECT email <> '' FROM first_admin), FALSE) AS ready,
+      COALESCE((SELECT transactional_email_enabled FROM auth_settings WHERE id = 1), FALSE) AS "transactionalEmailEnabled",
+      (SELECT jsonb_build_object(${accountColumns}) FROM app_users
+       WHERE ${condition} AND id <> ALL($2::text[])
+       ORDER BY created_at ASC, id ASC LIMIT 1) AS account
+  `, [identifier, excludedUserIds]);
+  return result.rows[0];
+}
+
+async function readWorkspaceState(client, userId, excludedUserIds) {
+  await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  try {
+    const auth = await readAuthAccount(client, "read-session-account", userId, excludedUserIds);
+    if (!auth.ready || !auth.account || (auth.transactionalEmailEnabled && auth.account.emailAuth?.verificationRequired)) {
+      await client.query("COMMIT");
+      return { ready: auth.ready, state: null };
+    }
+    const projects = await client.query(`
+      SELECT id FROM review_projects
+      WHERE $2::boolean OR owner_id = $1 OR owner_ids @> jsonb_build_array($1::text)
+         OR member_ids @> jsonb_build_array($1::text)
+      ORDER BY position ASC
+    `, [userId, auth.account.isAdmin]);
+    const state = await readRelationalState(client, projects.rows.map((row) => row.id));
+    await client.query("COMMIT");
+    return { ready: true, state };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  }
 }
 
 async function readLegacyBlobState(client) {
@@ -946,7 +1003,13 @@ function normalizeAuditHistoryLimit(value) {
 
 function rankedWorkflowEventsSql() {
   return `WITH ranked_events AS (
-    SELECT e.*, ROW_NUMBER() OVER (
+    SELECT e.*, COALESCE(
+        c.payload->>'projectId', c.payload->'recordA'->>'projectId',
+        c.payload->'recordB'->>'projectId',
+        CASE WHEN c.id IS NOT NULL THEN 'demo-review' END,
+        r.project_id, r.payload->>'projectId',
+        s.project_id, s.payload->>'projectId', p.id, ''
+      ) AS project_owner_id, ROW_NUMBER() OVER (
       PARTITION BY COALESCE(
         c.payload->>'projectId', c.payload->'recordA'->>'projectId',
         c.payload->'recordB'->>'projectId',
@@ -1647,8 +1710,8 @@ async function writeUserRoleMutation(client, mutation) {
 
 async function run() {
   const action = process.argv[2];
-  if (!["read", "read-auth-config", "read-import-state", "read-screening-state", "write", "write-screening-patch", "write-import-batch", "write-import-study", "write-dedup-decisions", "write-user-role"].includes(action)) {
-    throw new Error("Usage: node scripts/postgres-state-io.mjs <read|read-auth-config|read-import-state|read-screening-state|write|write-screening-patch|write-import-batch|write-import-study|write-dedup-decisions|write-user-role>");
+  if (!["read", "read-auth-config", "read-login-account", "read-session-account", "read-workspace-state", "read-import-state", "read-screening-state", "write", "write-screening-patch", "write-import-batch", "write-import-study", "write-dedup-decisions", "write-user-role"].includes(action)) {
+    throw new Error("Usage: node scripts/postgres-state-io.mjs <read|read-auth-config|read-login-account|read-session-account|read-workspace-state|read-import-state|read-screening-state|write|write-screening-patch|write-import-batch|write-import-study|write-dedup-decisions|write-user-role>");
   }
 
   const databaseUrl = process.env.DATABASE_URL;
@@ -1688,6 +1751,15 @@ async function run() {
     }
 
     const parsed = JSON.parse(raw);
+    if (action === "read-login-account" || action === "read-session-account") {
+      const identifier = action === "read-login-account" ? parsed.email : parsed.userId;
+      process.stdout.write(JSON.stringify(await readAuthAccount(client, action, identifier, parsed.excludedUserIds)));
+      return;
+    }
+    if (action === "read-workspace-state") {
+      process.stdout.write(JSON.stringify(await readWorkspaceState(client, parsed.userId, parsed.excludedUserIds)));
+      return;
+    }
     if (action === "read-screening-state") {
       process.stdout.write(JSON.stringify(await readScreeningState(client, parsed.projectId)));
       return;
@@ -1726,5 +1798,8 @@ async function run() {
 run().catch((error) => {
   // Best-effort rollback if a transaction is open.
   console.error(error instanceof Error ? error.message : String(error));
+  if (typeof error?.code === "string" && /^[A-Z0-9_]{1,32}$/.test(error.code)) {
+    console.error(`PRISMATICA_ERROR_CODE=${error.code}`);
+  }
   process.exit(1);
 });

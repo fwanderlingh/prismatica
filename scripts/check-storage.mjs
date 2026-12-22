@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,11 +9,13 @@ import { execFileSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
+const childProcess = require('node:child_process');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'prismatica-storage-test-'));
 const originalResolve = Module._resolveFilename;
 const originalLoad = Module._load;
 const originalEnv = { ...process.env };
+const originalExec = childProcess.execFileSync;
 try {
   const out = path.join(temp, 'out');
   const config = path.join(temp, 'tsconfig.json');
@@ -102,8 +105,43 @@ try {
   await assert.rejects(store.getStorageInfoForAdmin('reviewer'), error => error.status === 403);
   result = await store.getStorageInfoForAdmin(admin.id);
   assert.equal(result.total.bytes, 819);
-  console.log('Storage checks passed: local file sizes, disk capacity, empty reviews, orphan files, symlinks, paginated MinIO inventory, retained copies, errors, and administrator authorization.');
+
+  process.env.PRISMATICA_STORAGE_MODE = 'postgres';
+  const state = JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, 'utf8'));
+  childProcess.execFileSync = (command, args, options) => originalExec(command, [
+    '-e', 'process.stdout.write(JSON.stringify({ ...JSON.parse(process.argv[1]), padding: "x".repeat(21 * 1024 * 1024) }))',
+    JSON.stringify(state)
+  ], options);
+  assert.ok(Array.isArray(store.getReportsForProjectForUser(admin.id, 'review-a')), 'PostgreSQL state larger than 20 MiB can be read');
+
+  const account = {
+    id: admin.id, passwordSalt: 'isolated-storage-salt',
+    passwordHash: crypto.scryptSync('isolated-storage-password', 'isolated-storage-salt', 64).toString('hex'),
+    emailAuth: {}
+  };
+  let loginReads = 0;
+  childProcess.execFileSync = (_command, args) => {
+    if (args[1] === 'read-login-account') return JSON.stringify({
+      ready: true, transactionalEmailEnabled: false,
+      account: loginReads++ === 0 ? account : { ...account, passwordHash: 'changed-hash' }
+    });
+    if (args[1] === 'read-workspace-state') return JSON.stringify({ ready: true, state });
+    throw new Error('Unexpected database operation');
+  };
+  assert.throws(() => store.loginUser(admin.email, 'isolated-storage-password'), /incorrect/, 'a password reset between reads prevents login');
+
+  const secret = 'sensitive-subprocess-output-marker';
+  childProcess.execFileSync = () => {
+    throw Object.assign(new Error(secret), { code: 'ENOBUFS', status: 1, stdout: secret, stderr: `${secret}\nPRISMATICA_ERROR_CODE=42P01\n` });
+  };
+  assert.throws(() => store.getReportsForProjectForUser(admin.id, 'review-a'), error => {
+    assert.match(error.message, /PostgreSQL state operation read failed \(code ENOBUFS, database code 42P01, exit status 1\)/);
+    assert.ok(!require('node:util').inspect(error).includes(secret), 'subprocess data must not be logged with errors');
+    return true;
+  });
+  console.log('Storage checks passed: local and object inventory, authorization, large PostgreSQL state reads, and redacted subprocess failures.');
 } finally {
+  childProcess.execFileSync = originalExec;
   Module._resolveFilename = originalResolve;
   Module._load = originalLoad;
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];

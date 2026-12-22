@@ -532,6 +532,7 @@ exports.__workflowTest = {
               const action = args[1];
               bridgeOperations.push(action);
               if (action === 'read') return JSON.stringify({ ...databaseState, __storageRevision: String(databaseRevision) });
+              if (action === 'read-workspace-state') return JSON.stringify({ ready: true, state: databaseState });
               if (action === 'read-screening-state') return JSON.stringify({
                 state: { ...databaseState, __storageRevision: String(databaseRevision) }, revision: String(databaseRevision)
               });
@@ -581,7 +582,7 @@ exports.__workflowTest = {
           assert.deepEqual(workflow(reloaded), workflow(payload), `${backend}: ${action.name} returns the same workflow after reload`);
         }
         if (backend === 'postgres') {
-          assert.ok(bridgeOperations.filter(action => action === 'read').length >= actions.length);
+          assert.ok(bridgeOperations.filter(action => action === 'read-workspace-state').length >= actions.length);
           assert.equal(bridgeOperations.filter(action => action === 'write-screening-patch').length, 2, 'full-text reopen and re-vote use atomic incremental persistence');
           assert.equal(bridgeOperations.filter(action => action === 'write').length, actions.length - 3, 'other mutations retain full-state persistence');
         }

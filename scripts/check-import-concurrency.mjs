@@ -299,6 +299,52 @@ try {
     const invokeBridge = (action, state) => JSON.parse(originalExec(process.execPath, [path.join(root, 'scripts/postgres-state-io.mjs'), action], {
       cwd: root, env: process.env, input: state === undefined ? undefined : JSON.stringify(state), encoding: 'utf8'
     }).trim() || 'null');
+    const scopedFixture = fixture();
+    scopedFixture.projects[0].blindMode = true;
+    scopedFixture.projects.push(
+      { ...structuredClone(project), id: 'hidden-project', title: 'Private review', memberIds: [] },
+      { ...structuredClone(project), id: 'demo-review', title: 'Legacy review' }
+    );
+    scopedFixture.studies.push(
+      { ...seeds.screeningStudies[0], id: 'visible-study', projectId: project.id },
+      { ...seeds.screeningStudies[1], id: 'hidden-study', projectId: 'hidden-project' }
+    );
+    scopedFixture.reports.push(
+      { ...seeds.reportQueue[0], id: 'visible-report', projectId: project.id, studyId: 'visible-study' },
+      { ...seeds.reportQueue[1], id: 'hidden-report', projectId: 'hidden-project', studyId: 'hidden-study' }
+    );
+    scopedFixture.dedupCandidates.push(
+      { ...seeds.dedupCandidates[0], id: 'visible-candidate', projectId: project.id },
+      { ...seeds.dedupCandidates[0], id: 'hidden-candidate', projectId: 'hidden-project' }
+    );
+    scopedFixture.decisions.push(
+      { id: 'peer-decision', projectId: project.id, studyId: 'visible-study', userId: admin.id, userName: admin.name, stage: 'title_abstract', decisionValue: 'include', isCurrent: true, createdAt: '2026-01-02T00:00:00Z' },
+      { id: 'own-decision', projectId: project.id, studyId: 'visible-study', userId: reviewer.id, userName: reviewer.name, stage: 'title_abstract', decisionValue: 'include', isCurrent: true, createdAt: '2026-01-03T00:00:00Z' }
+    );
+    scopedFixture.events.push(
+      { id: 'visible-event', entity: 'visible-study', actor: admin.name, action: 'Visible event', time: '2026-01-02T00:00:00Z' },
+      { id: 'hidden-event', entity: 'hidden-candidate', actor: admin.name, action: 'Private event', time: '2026-01-01T00:00:00Z' },
+      { id: 'legacy-event', entity: 'unknown-entity', actor: admin.name, action: 'Legacy event', time: '2025-12-31T00:00:00Z' }
+    );
+    invokeBridge('write', scopedFixture);
+    for (const actor of [admin, reviewer]) {
+      childProcess.execFileSync = (file, args, options) => args[1] === 'read-workspace-state'
+        ? JSON.stringify({ ready: false, state: null })
+        : originalExec(file, args, options);
+      const expected = store.getAppStateForUser(actor.id);
+      childProcess.execFileSync = originalExec;
+      assert.deepEqual(store.getAppStateForUser(actor.id), expected, 'scoped workspace matches the existing authorized payload');
+    }
+    const scoped = invokeBridge('read-workspace-state', { userId: reviewer.id, excludedUserIds: [] });
+    assert.deepEqual(scoped.state.projects.map(item => item.id), [project.id, 'demo-review']);
+    assert.deepEqual(scoped.state.studies.map(item => item.id), ['visible-study']);
+    assert.deepEqual(scoped.state.reports.map(item => item.id), ['visible-report']);
+    assert.deepEqual(scoped.state.dedupCandidates.map(item => item.id), ['visible-candidate']);
+    assert.deepEqual(scoped.state.events.map(item => item.id), ['visible-event', 'legacy-event']);
+    assert.ok(scoped.state.users.every(user => user.passwordHash === 'redacted' && user.passwordSalt === 'redacted'));
+    assert.ok(scoped.state.users.every(user => Object.keys(user.emailAuth).length === 0));
+    assert.deepEqual(store.getAppStateForUser(reviewer.id).decisions.map(item => item.id), ['own-decision'], 'blind review still hides peer decisions');
+    assert.equal(invokeBridge('read-workspace-state', { userId: 'missing', excludedUserIds: [] }).state, null);
     invokeBridge('write', fixture());
     let realAttempts = 0;
     let resetInPostgres;

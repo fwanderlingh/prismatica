@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
+const childProcess = require('node:child_process');
 const { Pool } = require('pg');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'prismatica-email-'));
@@ -17,6 +18,7 @@ const originalResolve = Module._resolveFilename;
 const originalLoad = Module._load;
 const originalFetch = globalThis.fetch;
 const originalError = console.error;
+const originalExec = childProcess.execFileSync;
 const cookieJar = new Map();
 const sent = [];
 let mode = 'success';
@@ -285,6 +287,13 @@ try {
   databaseStarted = true;
   process.env.DATABASE_URL = `postgresql://email-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
   pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  await pool.query('CREATE DATABASE auth_bootstrap');
+  process.env.DATABASE_URL = `postgresql://email-test@localhost/auth_bootstrap?host=${encodeURIComponent(temp)}`;
+  process.env.PRISMATICA_STORAGE_MODE = 'postgres';
+  assert.equal(store.loginUser('admin@example.test', 'isolated-admin-password').currentUser.id, 'admin-root', 'an empty database bootstraps from the existing state file');
+  assert.equal(store.getUserSessionState('admin-root').isAdmin, true);
+  process.env.DATABASE_URL = `postgresql://email-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
+  process.env.PRISMATICA_STORAGE_MODE = 'file';
   process.env.PRISMATICA_SOURCE_STATE_FILE = process.env.PRISMATICA_DATA_FILE;
   execFileSync(process.execPath, ['scripts/migrate-users-to-postgres.mjs'], { cwd: root, env: process.env, stdio: 'pipe' });
   let stored = (await pool.query('SELECT email_auth FROM app_users WHERE id=$1', [fileUserId])).rows[0].email_auth;
@@ -295,10 +304,38 @@ try {
   await sync.syncUserByIdToPostgres(fileUserId);
   process.env.PRISMATICA_STORAGE_MODE = 'postgres';
   assert.equal(store.getPublicAuthConfig().authSettings.transactionalEmailEnabled, true);
+  const operations = [];
+  childProcess.execFileSync = (command, args, options) => {
+    operations.push(args[1]);
+    return originalExec(command, args, options);
+  };
+  assert.equal(store.getUserSessionState('admin-root').isAdmin, true);
+  assert.deepEqual(operations.splice(0), ['read-session-account'], 'session validation must not read the workspace');
+  assert.equal(store.getUserSessionState('missing'), null);
+  assert.deepEqual(operations.splice(0), ['read-session-account']);
+  assert.throws(() => store.loginUser('admin@example.test', 'wrong-password'), /incorrect/);
+  assert.deepEqual(operations.splice(0), ['read-login-account'], 'rejected logins must not read the workspace');
+  assert.throws(() => store.loginUser('missing@example.test', 'wrong-password'), /incorrect/);
+  assert.deepEqual(operations.splice(0), ['read-login-account']);
+  assert.equal(store.loginUser(' ADMIN@EXAMPLE.TEST ', 'isolated-admin-password').currentUser.id, 'admin-root');
+  assert.deepEqual(operations.splice(0), ['read-login-account', 'read-workspace-state', 'read-login-account'], 'successful login rechecks credentials after the scoped workspace read');
+  childProcess.execFileSync = originalExec;
+
+  const scopedSession = JSON.parse(execFileSync(process.execPath, ['scripts/postgres-state-io.mjs', 'read-session-account'], {
+    cwd: root, env: process.env, encoding: 'utf8', input: JSON.stringify({ userId: 'admin-root', excludedUserIds: [] })
+  }));
+  assert.deepEqual(Object.keys(scopedSession.account).sort(), ['emailAuth', 'isAdmin']);
+  assert.deepEqual(Object.keys(scopedSession.account.emailAuth).sort(), ['sessionVersion', 'verificationRequired']);
+  const scopedLogin = JSON.parse(execFileSync(process.execPath, ['scripts/postgres-state-io.mjs', 'read-login-account'], {
+    cwd: root, env: process.env, encoding: 'utf8', input: JSON.stringify({ email: 'admin@example.test', excludedUserIds: [] })
+  }));
+  assert.deepEqual(Object.keys(scopedLogin.account).sort(), ['emailAuth', 'id', 'passwordHash', 'passwordSalt']);
+  assert.equal(scopedLogin.account.id, 'admin-root');
   await exerciseFlows('postgres');
   assert.equal((await pool.query('SELECT transactional_email_enabled FROM auth_settings')).rows[0].transactional_email_enabled, false);
   console.log('All transactional email checks passed; no real emails sent.');
 } finally {
+  childProcess.execFileSync = originalExec;
   console.error = originalError;
   globalThis.fetch = originalFetch;
   Module._resolveFilename = originalResolve;

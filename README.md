@@ -432,6 +432,13 @@ Behavior:
 - If the relational tables are empty on first start, Prismatica can bootstrap from `PRISMATICA_DATA_FILE` (or default `./data/prismatica-state.json`) when available.
 - Legacy `app_state_store` is read only as a compatibility fallback during transition; new writes target relational tables.
 - After cutover, keep JSON only as backup/export fallback.
+- PostgreSQL session checks and login read only the relevant account's
+  authentication data. Login and workspace loading retrieve only accessible
+  reviews (all reviews for administrators), without other users' password
+  hashes or account tokens. Legacy bootstrap and import migration may still
+  require a full-state read; many mutations still use full-state reads and
+  writes. Keep application logs and backups private; never paste state
+  snapshots or unredacted subprocess errors into support requests.
 
 
 ## Network Access Patterns

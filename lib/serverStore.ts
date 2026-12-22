@@ -75,6 +75,7 @@ type PersistedState = {
 
 type StorageSnapshot = Partial<PersistedState> & { __storageRevision?: string };
 const storageRevisions = new WeakMap<PersistedState, string>();
+const readOnlyWorkspaceStates = new WeakSet<PersistedState>();
 
 type ScreeningCheckout = {
   projectId: string;
@@ -187,16 +188,31 @@ function postgresStateIoScriptPath() {
 }
 
 function runPostgresStateIo(
-  action: "read" | "read-auth-config" | "read-import-state" | "read-screening-state" | "write" | "write-import-batch" | "write-import-study" | "write-dedup-decisions" | "write-user-role" | "write-screening-patch",
+  action: "read" | "read-auth-config" | "read-login-account" | "read-session-account" | "read-workspace-state" | "read-import-state" | "read-screening-state" | "write" | "write-import-batch" | "write-import-study" | "write-dedup-decisions" | "write-user-role" | "write-screening-patch",
   payload?: unknown
 ) {
-  const output = execFileSync(process.execPath, [postgresStateIoScriptPath(), action], {
-    env: process.env,
-    input: action === "read" || action === "read-auth-config" ? undefined : `${JSON.stringify(payload)}\n`,
-    encoding: "utf8",
-    maxBuffer: 20 * 1024 * 1024
-  });
-  return output.trim();
+  try {
+    const output = execFileSync(process.execPath, [postgresStateIoScriptPath(), action], {
+      env: process.env,
+      input: action === "read" || action === "read-auth-config" ? undefined : `${JSON.stringify(payload)}\n`,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+      maxBuffer: Infinity
+    });
+    return output.trim();
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { status?: number | null; signal?: NodeJS.Signals | null; stderr?: string | null };
+    const databaseCode = typeof failure?.stderr === "string"
+      ? /^PRISMATICA_ERROR_CODE=([A-Z0-9_]{1,32})$/m.exec(failure.stderr)?.[1]
+      : undefined;
+    const details = [
+      typeof failure?.code === "string" && /^[A-Z0-9_]+$/.test(failure.code) ? `code ${failure.code}` : "",
+      databaseCode ? `database code ${databaseCode}` : "",
+      typeof failure?.status === "number" ? `exit status ${failure.status}` : "",
+      typeof failure?.signal === "string" && /^SIG[A-Z0-9]+$/.test(failure.signal) ? `signal ${failure.signal}` : ""
+    ].filter(Boolean);
+    throw new Error(`PostgreSQL state operation ${action} failed${details.length ? ` (${details.join(", ")})` : ""}.`);
+  }
 }
 
 function readStateFromJsonFile(filePath: string): Partial<PersistedState> | null {
@@ -327,6 +343,13 @@ function normalizeStorageSnapshot(snapshot: StorageSnapshot, rebuildDerivedState
   return state;
 }
 
+function hasUnmaterializedLegacyImports(snapshot: Partial<PersistedState>) {
+  return (snapshot.imports ?? []).some(
+    (batch) => batch.records > 0 &&
+      !(snapshot.studies ?? []).some((study) => study.projectId === batch.projectId && study.importBatchId === batch.id)
+  );
+}
+
 function readState(): PersistedState {
   if (usePostgresStateStore()) {
     const serializedState = runPostgresStateIo("read");
@@ -338,13 +361,9 @@ function readState(): PersistedState {
     }
 
     const parsed = JSON.parse(serializedState) as StorageSnapshot;
-    const hasUnmaterializedLegacyImports = (parsed.imports ?? []).some(
-      (batch) =>
-        batch.records > 0 &&
-        !(parsed.studies ?? []).some((study) => study.projectId === batch.projectId && study.importBatchId === batch.id)
-    );
-    const normalized = normalizeStorageSnapshot(parsed, hasUnmaterializedLegacyImports);
-    if (hasUnmaterializedLegacyImports) {
+    const needsLegacyImportMigration = hasUnmaterializedLegacyImports(parsed);
+    const normalized = normalizeStorageSnapshot(parsed, needsLegacyImportMigration);
+    if (needsLegacyImportMigration) {
       writeState(normalized);
     }
     return normalized;
@@ -363,7 +382,22 @@ function readState(): PersistedState {
   return normalized;
 }
 
+function readWorkspaceState(userId: string): PersistedState {
+  if (!usePostgresStateStore()) return readState();
+  const result = JSON.parse(runPostgresStateIo("read-workspace-state", { userId, excludedUserIds: [...demoUserIds] })) as {
+    ready: boolean;
+    state: StorageSnapshot | null;
+  };
+  if (!result.ready) return readState();
+  if (!result.state) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
+  if (hasUnmaterializedLegacyImports(result.state)) return readState();
+  const state = normalizeStorageSnapshot(result.state);
+  readOnlyWorkspaceStates.add(state);
+  return state;
+}
+
 function writeState(state: PersistedState) {
+  if (readOnlyWorkspaceStates.has(state)) throw new Error("Cannot write a read-only workspace snapshot.");
   if (usePostgresStateStore()) {
     const serializedResult = runPostgresStateIo("write", {
       ...state,
@@ -916,7 +950,7 @@ function hashPassword(password: string) {
   return { passwordHash, passwordSalt };
 }
 
-function verifyPassword(password: string, user: StoredUser) {
+function verifyPassword(password: string, user: Pick<StoredUser, "passwordHash" | "passwordSalt">) {
   const expected = Buffer.from(user.passwordHash, "hex");
   const actual = crypto.scryptSync(password, user.passwordSalt, 64);
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
@@ -1478,7 +1512,7 @@ function buildProjectWorkflowConflicts(state: PersistedState, project: ReviewPro
 }
 
 export function getAppStateForUser(userId: string): AppStatePayload {
-  return buildPayload(readState(), userId);
+  return buildPayload(readWorkspaceState(userId), userId);
 }
 
 export function canAccessProjectRoute(projectId: string, userId: string | null) {
@@ -1603,6 +1637,33 @@ export function updateReviewSettingsForUser(
 
 export function loginUser(email: string, password: string): AppStatePayload {
   const normalizedEmail = email.trim().toLowerCase();
+  if (usePostgresStateStore()) {
+    const result = JSON.parse(runPostgresStateIo("read-login-account", { email: normalizedEmail, excludedUserIds: [...demoUserIds] })) as {
+      ready: boolean;
+      transactionalEmailEnabled: boolean;
+      account: Pick<StoredUser, "id" | "passwordHash" | "passwordSalt" | "emailAuth"> | null;
+    };
+    if (result.ready) {
+      const account = result.account;
+      if (!account || !account.passwordHash || !account.passwordSalt || !password || !verifyPassword(password, account)) {
+        throw new ApiError("Email or password is incorrect.", 401);
+      }
+      if (result.transactionalEmailEnabled && account.emailAuth?.verificationRequired) {
+        throw new ApiError("Confirm your email before signing in. You can request a new confirmation email below.", 403);
+      }
+      const state = readWorkspaceState(account.id);
+      const latest = JSON.parse(runPostgresStateIo("read-login-account", { email: normalizedEmail, excludedUserIds: [...demoUserIds] })) as typeof result;
+      const user = state.users.find((candidate) => candidate.id === account.id && candidate.email.toLowerCase() === normalizedEmail);
+      if (!user || !latest.ready || !latest.account || latest.account.id !== account.id ||
+          latest.account.passwordHash !== account.passwordHash || latest.account.passwordSalt !== account.passwordSalt) {
+        throw new ApiError("Email or password is incorrect.", 401);
+      }
+      if (latest.transactionalEmailEnabled && latest.account.emailAuth?.verificationRequired) {
+        throw new ApiError("Confirm your email before signing in. You can request a new confirmation email below.", 403);
+      }
+      return buildPayload(state, user.id);
+    }
+  }
   const state = readState();
   const user = state.users.find((candidate) => candidate.email.toLowerCase() === normalizedEmail);
 
@@ -1617,6 +1678,18 @@ export function loginUser(email: string, password: string): AppStatePayload {
 }
 
 export function getUserSessionState(userId: string) {
+  if (usePostgresStateStore()) {
+    const result = JSON.parse(runPostgresStateIo("read-session-account", { userId, excludedUserIds: [...demoUserIds] })) as {
+      ready: boolean;
+      transactionalEmailEnabled: boolean;
+      account: Pick<StoredUser, "isAdmin" | "emailAuth"> | null;
+    };
+    if (result.ready) {
+      const user = result.account;
+      if (!user || (result.transactionalEmailEnabled && user.emailAuth?.verificationRequired)) return null;
+      return { version: user.emailAuth?.sessionVersion ?? "", isAdmin: user.isAdmin };
+    }
+  }
   const state = readState();
   const user = getUser(state, userId);
   if (!user || (state.authSettings.transactionalEmailEnabled && user.emailAuth?.verificationRequired)) return null;
