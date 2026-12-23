@@ -151,6 +151,11 @@ pills and direct access to reports that need arbitration or finalization.
 7. Define extraction templates and collect reviewer submissions.
 8. Build extraction consensus and validate/export reporting output.
 
+Duplicate decisions survive later imports and citation edits while both citations
+remain in the project. If an edit lowers the match score, the comparison shows
+the updated details. Choose **Undo** to reopen a pair for review. Deleting either
+citation removes the pair.
+
 **Resolve Conflicts** opens a list for the current phase: **Screening Conflicts**
 or **Full Text Conflicts**. Each review queue opens its own conflict list;
 Project Overview opens the list for the project's current phase. Choose a

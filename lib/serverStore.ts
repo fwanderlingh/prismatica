@@ -4218,6 +4218,7 @@ export function updateDedupCandidateForUser(
       ...candidate,
       projectId,
       status,
+      reopened: status === "pending" ? true : undefined,
       excludedStudyId: status === "confirmed" || status === "auto_confirmed" ? selectedExcludedStudyId : undefined,
       resolvedByUserId: status === "pending" ? undefined : currentUser.id
     };
@@ -4276,7 +4277,7 @@ export function rejectPendingDedupCandidatesForUser(userId: string, projectId: s
   const pendingCandidateIds = new Set(pendingCandidates.map((candidate) => candidate.id));
   state.dedupCandidates = state.dedupCandidates.map((candidate) =>
     pendingCandidateIds.has(candidate.id)
-      ? { ...candidate, projectId, status: "rejected", excludedStudyId: undefined, resolvedByUserId: currentUser.id }
+      ? { ...candidate, projectId, status: "rejected", reopened: undefined, excludedStudyId: undefined, resolvedByUserId: currentUser.id }
       : candidate
   );
   syncProjectWorkflowCounts(state, project.id);
@@ -5072,6 +5073,10 @@ function getConfirmedDuplicateStudyIds(state: PersistedState, projectId: string)
   );
 }
 
+function shouldRetainDedupCandidate(candidate: DedupCandidate | undefined) {
+  return candidate !== undefined && (candidate.status !== "pending" || candidate.reopened === true);
+}
+
 function syncDedupCandidatesForProject(state: PersistedState, projectId: string) {
   const projectStudies = state.studies
     .filter((study) => study.projectId === projectId)
@@ -5087,6 +5092,11 @@ function syncDedupCandidatesForProject(state: PersistedState, projectId: string)
     if (!studiesById.has(study.id)) studiesById.set(study.id, study);
   }
   const pairKeys = collectDedupPairKeys(projectStudies);
+  // The shortlist changes as the review grows. Always revisit reviewed pairs
+  // using the current citations, even when discovery would now skip them.
+  for (const [pairKey, candidate] of existingByPair) {
+    if (shouldRetainDedupCandidate(candidate)) pairKeys.add(pairKey);
+  }
   const generatedCandidates = Array.from(pairKeys)
     .map((pairKey) => {
       const [leftId, rightId] = pairKey.split("|");
@@ -5168,11 +5178,13 @@ function buildDedupCandidate(projectId: string, left: Study, right: Study, exist
       : Math.max(0.94, Math.min(0.995, 0.82 + titleScore * 0.1 + authorScore * 0.05 + yearScore * 0.025))
     : titleScore * 0.7 + authorScore * 0.2 + yearScore * 0.1;
 
-  if (!doiMatch && (weightedScore < 0.82 || titleScore < 0.68)) {
+  const meetsThreshold = doiMatch || (weightedScore >= 0.82 && titleScore >= 0.68);
+  if (!meetsThreshold && !shouldRetainDedupCandidate(existingCandidate)) {
     return null;
   }
 
   const notes = [
+    !meetsThreshold ? "Previously reviewed pair. The current citation details fall below the matching threshold." : "",
     doiMatch ? "Normalized DOI match" : "",
     authorScore >= 0.95 ? "Same first author" : authorScore >= 0.55 ? "Similar first author" : "",
     yearScore === 1 ? "Same year" : "",
@@ -5187,7 +5199,12 @@ function buildDedupCandidate(projectId: string, left: Study, right: Study, exist
     score: Math.round(weightedScore * 1000) / 1000,
     method: exactMetadataMatch ? "Exact DOI + citation metadata" : doiMatch ? "Normalized DOI + citation metadata" : "Fuzzy title + first author + year",
     status: existingCandidate?.status ?? "pending",
-    excludedStudyId: existingCandidate?.excludedStudyId,
+    reopened: existingCandidate?.reopened,
+    // Older decisions implicitly excluded the original record B, even if
+    // repairing import item numbers changes the display order of the pair.
+    excludedStudyId: existingCandidate?.status === "confirmed" || existingCandidate?.status === "auto_confirmed"
+      ? existingCandidate.excludedStudyId ?? existingCandidate.recordB.id
+      : undefined,
     resolvedByUserId: existingCandidate?.resolvedByUserId,
     explanation: {
       title: Math.round(titleScore * 100) / 100,

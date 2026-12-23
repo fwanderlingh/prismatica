@@ -268,6 +268,7 @@ export type DedupCandidate = {
   status: "pending" | "confirmed" | "rejected" | "auto_confirmed";
   excludedStudyId?: string;
   resolvedByUserId?: string;
+  reopened?: boolean;
   explanation: {
     title: number;
     author: number;

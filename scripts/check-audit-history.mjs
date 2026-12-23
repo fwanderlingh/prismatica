@@ -107,6 +107,30 @@ try {
   payload = store.rejectPendingDedupCandidatesForUser(admin.id, project.id);
   assert.match(payload.events[0].action, /Included both citations for 1 duplicate pair/);
   assert.equal(payload.dedupCandidates.find(candidate => candidate.id === pair.id).resolvedByUserId, admin.id);
+  assert.equal(payload.dedupCandidates.find(candidate => candidate.id === pair.id).reopened, undefined);
+
+  // Legacy decisions implicitly excluded record B. A change to display order
+  // must preserve that citation's identity and its link to the original event.
+  const legacy = fixture(100, 0);
+  legacy.dedupCandidates[0].status = 'confirmed';
+  legacy.studies = [{ ...pair.recordA, importItemId: 2 }, { ...pair.recordB, importItemId: 1 }];
+  legacy.events = [event(1, pair.id)];
+  writeFixture(legacy);
+  for (let read = 0; read < 2; read++) {
+    const restored = store.getAppStateForUser(admin.id);
+    assert.equal(restored.dedupCandidates.length, 1);
+    const [candidate] = restored.dedupCandidates;
+    assert.equal(candidate.id, pair.id);
+    assert.equal(candidate.recordA.id, pair.recordB.id);
+    assert.equal(candidate.excludedStudyId, pair.recordB.id);
+    assert.equal(restored.events[0].entity, candidate.id);
+  }
+
+  // Unreviewed suggestions still disappear when the citations no longer match.
+  const unreviewed = fixture(100, 0);
+  unreviewed.studies[1] = { ...pair.recordB, title: 'Unrelated work on tectonic faults', doi: '' };
+  writeFixture(unreviewed);
+  assert.deepEqual(store.getAppStateForUser(admin.id).dedupCandidates, []);
 
   // Import stage reporting must not change persistence or report a saved result early.
   writeFixture(fixture(100));

@@ -45,6 +45,7 @@ try {
   process.env.PRISMATICA_ADMIN_EMAIL = 'import-admin@example.test';
   process.env.PRISMATICA_ADMIN_PASSWORD = 'isolated-import-admin-password';
   const store = require(path.join(out, 'lib/serverStore.js'));
+  const { getConfirmedDuplicateStudyIds } = require(path.join(out, 'lib/workflowSelectors.js'));
   remotePdf = require(path.join(out, 'lib/remotePdf.js'));
   originalFetchPublicPdf = remotePdf.fetchPublicPdf;
   const seeds = require(path.join(out, 'lib/prismaData.js'));
@@ -144,6 +145,76 @@ try {
     releaseFirst();
     await first.catch(() => undefined);
   }
+
+  // These titles match by similarity only. Once the review exceeds 1,200
+  // records, the short author/year key no longer selects this pair for scoring.
+  async function checkDedupResolutionAfterGrowth(status) {
+    const first = await store.createImportBatchForUser(reviewer.id, project.id, input('pair.bib', [
+      '@article{a, title={Patient safety analysis}, author={Li}, year={2020}}',
+      '@article{b, title={Analysis patient safety}, author={Li}, year={2020}}'
+    ].join('\n')));
+    assert.equal(first.dedupCandidates.length, 1);
+    const pair = first.dedupCandidates[0];
+    const excludedId = status === 'rejected' ? undefined : pair.recordA.id;
+    store.updateDedupCandidateForUser(admin.id, pair.id, status, excludedId);
+
+    const unrelated = Array.from({ length: 1199 }, (_, i) => citation(`other${i}`, `Unrelated topic${i}`));
+    await store.createImportBatchForUser(reviewer.id, project.id, input('unrelated.bib', unrelated.join('\n')));
+    const reloaded = store.getAppStateForUser(reviewer.id);
+    assert.equal(reloaded.studies.length, 1201);
+    const retained = reloaded.dedupCandidates.find(candidate => candidate.id === pair.id);
+    assert.ok(retained, `the ${status} pair survives a large import and reload`);
+    assert.equal(retained.status, status);
+    assert.equal(retained.resolvedByUserId, admin.id);
+    assert.equal(retained.excludedStudyId, excludedId);
+    assert.deepEqual(getConfirmedDuplicateStudyIds(reloaded.dedupCandidates), new Set(excludedId ? [excludedId] : []));
+    if (excludedId) {
+      const target = { projectId: project.id, studyId: excludedId };
+      const checkout = store.updateScreeningCheckoutForUser(reviewer.id, { ...target, action: 'acquire', checkoutId: 'excluded' });
+      assert.match(checkout.message, /excluded as a duplicate/);
+      assert.throws(() => store.addScreeningDecisionForUser(reviewer.id, { ...target, decisionValue: 'include' }), /excluded as a duplicate/);
+    }
+  }
+
+  for (const status of ['confirmed', 'auto_confirmed', 'rejected']) {
+    reset();
+    await checkDedupResolutionAfterGrowth(status);
+  }
+
+  async function checkEditedDedupResolution() {
+    const first = await store.createImportBatchForUser(reviewer.id, project.id, input('editable.bib', [
+      citation('a', 'Hospital safety outcomes'), citation('b', 'Hospital safety outcomes')
+    ].join('\n')));
+    const [pair] = first.dedupCandidates;
+    const { recordA, recordB } = pair;
+    const reloadPair = () => store.getAppStateForUser(reviewer.id).dedupCandidates.find(candidate => candidate.id === pair.id);
+    store.updateDedupCandidateForUser(admin.id, pair.id, 'confirmed', recordA.id);
+    const title = 'Revised citation about bridge engineering';
+    store.updateImportStudyForUser(reviewer.id, project.id, recordA.importBatchId, recordA.id, {
+      title, authors: ['Jones'], year: 1990
+    });
+    const edited = reloadPair();
+    assert.equal(edited.status, 'confirmed');
+    assert.equal(edited.excludedStudyId, recordA.id);
+    assert.equal(edited.recordA.title, title, 'retained pairs reflect the edited citation');
+    assert.ok(edited.score < 0.82, 'the edited pair would no longer be discovered');
+
+    store.updateDedupCandidateForUser(admin.id, pair.id, 'pending');
+    await store.createImportBatchForUser(reviewer.id, project.id, input('recalculate.bib'));
+    const reopened = reloadPair();
+    assert.equal(reopened.status, 'pending', 'an explicit undo stays available for review after recalculation');
+    assert.equal(reopened.excludedStudyId, undefined);
+    assert.equal(reopened.resolvedByUserId, undefined);
+    store.updateDedupCandidateForUser(reviewer.id, pair.id, 'confirmed', recordA.id);
+    assert.equal(reloadPair().resolvedByUserId, reviewer.id);
+    store.deleteImportStudyForUser(reviewer.id, project.id, recordB.importBatchId, recordB.id);
+    assert.equal(reloadPair(), undefined, 'deleting one citation removes its resolved pair');
+    const remaining = store.getAppStateForUser(reviewer.id);
+    assert.ok(remaining.studies.some(study => study.id === recordA.id));
+    assert.ok(!getConfirmedDuplicateStudyIds(remaining.dedupCandidates).has(recordA.id));
+  }
+  reset();
+  await checkEditedDedupResolution();
 
   for (const mutation of ['project deleted', 'membership removed', 'user deleted']) {
     reset();
@@ -381,7 +452,11 @@ try {
     assert.deepEqual(afterEdit.imports.map(item => item.id), batchOrder, 'editing a prepended batch must preserve persisted batch order');
     assert.deepEqual(afterEdit.studies.map(item => item.id), studyOrder, 'editing a prepended study must preserve persisted citation order');
     assert.equal(afterEdit.studies[0].title, 'Edited newest citation');
-    console.log('Disposable PostgreSQL checks passed: real revision conflict, retry, concurrent project changes, password reset, session revocation, and stable import/edit ordering.');
+    invokeBridge('write', fixture());
+    await checkDedupResolutionAfterGrowth('confirmed');
+    invokeBridge('write', fixture());
+    await checkEditedDedupResolution();
+    console.log('Disposable PostgreSQL checks passed: real revision conflict, retry, concurrent project changes, password reset, session revocation, stable import/edit ordering, and duplicate exclusion after a large import.');
   }
   console.log('Import concurrency checks passed: password/session preservation, unrelated changes, overlapping imports, item IDs, dedup resolution, revoked access, PDFs, and incremental PostgreSQL persistence.');
 } finally {
