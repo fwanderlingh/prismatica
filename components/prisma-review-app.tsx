@@ -65,7 +65,7 @@ import { getExtractionConsensusQueue } from "@/lib/consensusQueue";
 import { getNavigationAttention, getProjectAttention } from "@/lib/projectAttention";
 import { readFileWithProgress, readImportProgress, type LoadProgress as LoadingProgress } from "@/lib/loadProgress";
 import { LoadProgress } from "./review-sections/load-progress";
-import type { ApiErrorPayload, AppAuthSettings, AppMutationPayload, AppStatePayload, PublicAuthConfigPayload } from "@/lib/apiTypes";
+import type { ApiErrorPayload, AppAuthSettings, AppMutationPayload, AppStatePayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "@/lib/apiTypes";
 import { evaluateStage, type DecisionValue } from "@/lib/workflow";
 import { formatAuthorList } from "@/lib/reviewDisplay";
 import {
@@ -1564,13 +1564,22 @@ export function PrismaReviewApp() {
       organization: currentUser.organization,
       title: currentUser.title,
       currentPassword: "",
-      newPassword: "",
+      newPassword: ""
+    }));
+  }, [currentUser.id, currentUser.name, currentUser.organization, currentUser.title]);
+
+  useLayoutEffect(() => {
+    setAccountForm((previous) => ({
+      ...previous,
       websitePalette: currentUser.websitePalette ?? "teal",
       websiteTheme: currentUser.websiteTheme ?? "system",
       websiteWidth: currentUser.websiteWidth ?? "full"
     }));
+  }, [currentUser.id, currentUser.websitePalette, currentUser.websiteTheme, currentUser.websiteWidth]);
+
+  useLayoutEffect(() => {
     setAccountMessage("");
-  }, [currentUser.id, currentUser.name, currentUser.organization, currentUser.title, currentUser.websitePalette, currentUser.websiteTheme, currentUser.websiteWidth]);
+  }, [currentUser.id]);
 
   useEffect(() => {
     setReviewSettingsForm({
@@ -2829,30 +2838,32 @@ export function PrismaReviewApp() {
     setAccountMessageTarget(action);
     setPendingAccountAction(action);
     try {
-      const requestBody =
-        action === "preferences"
-          ? {
-              websitePalette: accountForm.websitePalette,
-              websiteTheme: accountForm.websiteTheme,
-              websiteWidth: accountForm.websiteWidth
-            }
-          : {
-              name: accountForm.name,
-              organization: accountForm.organization,
-              title: accountForm.title,
-              currentPassword: accountForm.currentPassword,
-              newPassword: accountForm.newPassword
-            };
-      const payload = await apiRequest<AppStatePayload>("/api/me", {
-        method: "PATCH",
-        body: JSON.stringify(requestBody)
-      });
-      applyAppState(payload);
-      setAccountForm((previous) => ({
-        ...previous,
-        currentPassword: "",
-        newPassword: ""
-      }));
+      const requestBody: Record<string, string> = {};
+      if (action === "preferences") {
+        if (accountForm.websitePalette !== (currentUser.websitePalette ?? "teal")) requestBody.websitePalette = accountForm.websitePalette;
+        if (accountForm.websiteTheme !== (currentUser.websiteTheme ?? "system")) requestBody.websiteTheme = accountForm.websiteTheme;
+        if (accountForm.websiteWidth !== (currentUser.websiteWidth ?? "full")) requestBody.websiteWidth = accountForm.websiteWidth;
+      } else {
+        if (accountForm.name !== currentUser.name) requestBody.name = accountForm.name;
+        if (accountForm.organization !== currentUser.organization) requestBody.organization = accountForm.organization;
+        if (accountForm.title !== currentUser.title) requestBody.title = accountForm.title;
+        if (accountForm.newPassword.trim()) {
+          requestBody.currentPassword = accountForm.currentPassword;
+          requestBody.newPassword = accountForm.newPassword;
+        }
+      }
+
+      if (Object.keys(requestBody).length) {
+        const { currentUser: saved } = await apiRequest<ProfileUpdatePayload>("/api/me", {
+          method: "PATCH",
+          body: JSON.stringify(requestBody)
+        });
+        setUsers((previous) => previous.map((user) => user.id === saved.id ? saved : user));
+        if (requestBody.organization !== undefined) syncNewProjectUserContext(saved);
+      }
+      if (action === "account") {
+        setAccountForm((previous) => ({ ...previous, currentPassword: "", newPassword: "" }));
+      }
       setAccountMessage(action === "preferences" ? "Preferences saved." : "Account details saved.");
     } catch (error) {
       setAccountMessage(getErrorMessage(error));

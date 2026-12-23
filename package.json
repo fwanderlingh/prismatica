@@ -14,6 +14,7 @@
     "check:maintenance": "node scripts/check-maintenance.mjs",
     "check:navigation": "node scripts/check-navigation.mjs",
     "check:palette": "node scripts/check-palette-preference.mjs",
+    "check:profile": "node scripts/check-profile-persistence.mjs",
     "check:progress": "node scripts/check-load-progress.mjs",
     "check:screening-progress": "node scripts/check-screening-progress.mjs",
     "check:screening-postpone": "node scripts/check-screening-postpone.mjs",

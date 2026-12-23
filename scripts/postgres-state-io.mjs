@@ -683,9 +683,11 @@ async function readAuthAccount(client, action, identifier, excludedUserIds) {
     : `'isAdmin', is_admin, 'emailAuth', jsonb_build_object(
          'verificationRequired', email_auth->'verificationRequired', 'sessionVersion', email_auth->'sessionVersion')`;
   const condition = action === "read-login-account" ? "lower(email) = $1" : "id = $1";
+  // Resolve the profile columns too, so a session on a pre-migration database
+  // still initializes them before the first profile PATCH.
   const result = await client.query(`
     WITH first_admin AS (
-      SELECT email FROM app_users WHERE is_admin AND id <> ALL($2::text[])
+      SELECT email, website_width, website_palette FROM app_users WHERE is_admin AND id <> ALL($2::text[])
       ORDER BY created_at ASC, id ASC LIMIT 1
     )
     SELECT COALESCE((SELECT email <> '' FROM first_admin), FALSE) AS ready,
@@ -1809,7 +1811,9 @@ async function run() {
       return;
     }
 
-    await ensureSchema(client);
+    // Schema setup takes exclusive locks on review tables. Existing sessions
+    // can authenticate without those locks even while a review is being edited.
+    if (action !== "read-session-account") await ensureSchema(client);
 
     if (action === "read") {
       const { state } = await readStateSnapshot(client);
@@ -1829,7 +1833,13 @@ async function run() {
     }
     if (action === "read-login-account" || action === "read-session-account") {
       const identifier = action === "read-login-account" ? parsed.email : parsed.userId;
-      process.stdout.write(JSON.stringify(await readAuthAccount(client, action, identifier, parsed.excludedUserIds)));
+      const readAccount = () => readAuthAccount(client, action, identifier, parsed.excludedUserIds);
+      const account = await readAccount().catch(async (error) => {
+        if (action !== "read-session-account" || !["42P01", "42703"].includes(error.code)) throw error;
+        await ensureSchema(client);
+        return readAccount();
+      });
+      process.stdout.write(JSON.stringify(account));
       return;
     }
     if (action === "read-workspace-state") {

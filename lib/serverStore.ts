@@ -7,7 +7,8 @@ import fs from "fs";
 import path from "path";
 import { isDeepStrictEqual } from "util";
 import { normalizeAuditHistoryLimit } from "./auditHistory";
-import type { AppAuthSettings, AppReviewSettings, AppMutationPayload, AppStatePayload, PublicAuthConfigPayload } from "./apiTypes";
+import type { AppAuthSettings, AppReviewSettings, AppMutationPayload, AppStatePayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "./apiTypes";
+import { readProfileCredentials, updatePostgresProfile, type ProfileChanges } from "./postgresProfile";
 import { createPdfStorageAdapter } from "./pdfStorage";
 import { acknowledgePdfDeletion, claimPdfDeletions, pdfDeletionJob, pdfDeletionTarget, type PdfDeletionJob } from "./pdfDeletionQueue";
 import { fetchPublicPdf, RemotePdfSizeError } from "./remotePdf";
@@ -1019,7 +1020,7 @@ function verifyRegistrationCaptcha(token: string | undefined, answer: string | u
   }
 }
 
-function publicUser(user: StoredUser): AppUser {
+function publicUser(user: AppUser): AppUser {
   return {
     id: user.id,
     name: user.name,
@@ -1859,7 +1860,7 @@ export function registerUser(input: {
   return buildPayload(state, newUser.id);
 }
 
-export function updateCurrentUserForUser(
+export async function updateCurrentUserForUser(
   userId: string,
   input: {
     name?: string;
@@ -1871,56 +1872,60 @@ export function updateCurrentUserForUser(
     websitePalette?: string;
     websiteWidth?: string;
   }
-): AppStatePayload {
-  const state = readState();
-  const user = getUser(state, userId);
-  if (!user) {
-    throw new ApiError("Your session is no longer valid. Sign in again.", 401);
+): Promise<ProfileUpdatePayload> {
+  const invalidSession = () => new ApiError("Your session is no longer valid. Sign in again.", 401);
+  if (demoUserIds.has(userId)) throw invalidSession();
+
+  const changes: ProfileChanges = {};
+  if (input.name !== undefined) {
+    changes.name = input.name.trim();
+    changes.initials = getInitials(changes.name);
   }
-
-  const name = input.name?.trim() ?? user.name;
-  const organization = input.organization?.trim() ?? user.organization;
-  const title = input.title?.trim() ?? user.title;
-  const newPassword = input.newPassword?.trim() ?? "";
-  const websiteTheme = input.websiteTheme === undefined ? normalizeWebsiteTheme(user.websiteTheme) : normalizeWebsiteTheme(input.websiteTheme);
-  const websitePalette = input.websitePalette === undefined ? normalizeWebsitePalette(user.websitePalette) : normalizeWebsitePalette(input.websitePalette);
-  const websiteWidth = input.websiteWidth === undefined ? normalizeWebsiteWidth(user.websiteWidth) : normalizeWebsiteWidth(input.websiteWidth);
-
-  if (!name || !organization || !title) {
+  if (input.organization !== undefined) changes.organization = input.organization.trim();
+  if (input.title !== undefined) changes.title = input.title.trim();
+  if (changes.name === "" || changes.organization === "" || changes.title === "") {
     throw new ApiError("Name, organization, and role title are required.");
   }
+  if (input.websiteTheme !== undefined) changes.websiteTheme = normalizeWebsiteTheme(input.websiteTheme);
+  if (input.websitePalette !== undefined) changes.websitePalette = normalizeWebsitePalette(input.websitePalette);
+  if (input.websiteWidth !== undefined) changes.websiteWidth = normalizeWebsiteWidth(input.websiteWidth);
 
-  let passwordUpdate: Pick<StoredUser, "passwordHash" | "passwordSalt"> | undefined;
+  const state = usePostgresStateStore() ? null : readState();
+  const user = state ? getUser(state, userId) : undefined;
+  const newPassword = input.newPassword?.trim() ?? "";
+  let passwordUpdate;
   if (newPassword) {
+    const previous = state ? user : await readProfileCredentials(userId);
+    if (!previous) throw invalidSession();
     const currentPassword = input.currentPassword?.trim() ?? "";
-    if (!currentPassword || !verifyPassword(currentPassword, user)) {
+    if (!currentPassword || !verifyPassword(currentPassword, previous)) {
       throw new ApiError("Enter your current password to set a new password.", 403);
     }
     if (newPassword.length < 8) {
       throw new ApiError("New password must be at least 8 characters.");
     }
-    passwordUpdate = hashPassword(newPassword);
+    passwordUpdate = { ...hashPassword(newPassword), previous, sessionVersion: crypto.randomUUID() };
   }
 
-  state.users = state.users.map((candidate) =>
-    candidate.id === userId
-      ? {
-          ...candidate,
-          name,
-          initials: getInitials(name),
-          organization,
-          title,
-          websiteTheme,
-          websitePalette,
-          websiteWidth,
-          ...(passwordUpdate ?? {}),
-          ...(passwordUpdate ? { emailAuth: { ...candidate.emailAuth, sessionVersion: crypto.randomUUID(), "password-reset": undefined, verification: undefined } } : {}),
-          updatedAt: new Date().toISOString()
-        }
-      : candidate
-  );
-  writeState(state);
-  return buildPayload(state, userId);
+  if (!state) {
+    const updated = await updatePostgresProfile(userId, changes, passwordUpdate);
+    if (!updated) throw invalidSession();
+    return { currentUser: publicUser(updated) };
+  }
+
+  if (!user) throw invalidSession();
+  if (passwordUpdate) {
+    user.passwordHash = passwordUpdate.passwordHash;
+    user.passwordSalt = passwordUpdate.passwordSalt;
+    user.emailAuth = { ...user.emailAuth, sessionVersion: passwordUpdate.sessionVersion };
+    delete user.emailAuth["password-reset"];
+    delete user.emailAuth.verification;
+  }
+  if (passwordUpdate || Object.keys(changes).length) {
+    Object.assign(user, changes, { updatedAt: new Date().toISOString() });
+    writeState(state);
+  }
+  return { currentUser: publicUser(user) };
 }
 
 export function adminResetPasswordForUser(adminUserIdInput: string, targetUserId: string): AppMutationPayload {

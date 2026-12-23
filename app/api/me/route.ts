@@ -15,7 +15,7 @@ export async function PATCH(request: Request) {
     const websiteTheme = typeof body.websiteTheme === "string" ? body.websiteTheme : undefined;
     const websitePalette = typeof body.websitePalette === "string" ? body.websitePalette : undefined;
     const websiteWidth = typeof body.websiteWidth === "string" ? body.websiteWidth : undefined;
-    const payload = updateCurrentUserForUser(userId, {
+    const payload = await updateCurrentUserForUser(userId, {
       name,
       organization,
       title,

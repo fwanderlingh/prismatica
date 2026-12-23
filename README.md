@@ -455,6 +455,13 @@ Behavior:
 - If the relational tables are empty on first start, Prismatica can bootstrap from `PRISMATICA_DATA_FILE` (or default `./data/prismatica-state.json`) when available.
 - Legacy `app_state_store` is read only as a compatibility fallback during transition; new writes target relational tables.
 - After cutover, keep JSON only as backup/export fallback.
+- `PATCH /api/me` saves appearance, account details, and passwords directly
+  on the signed-in user's `app_users` row. It returns only `{ currentUser }`
+  with public profile fields. A preference change needs no review data or
+  password hashes. The JSON backend keeps its existing file storage and
+  optional user sync. Run `npm run check:profile` with PostgreSQL tools
+  installed to test isolated writes and concurrent edits in a temporary
+  cluster. Run `npm run check:palette` to check the profile form and cookies.
 - PostgreSQL session checks and login read only the relevant account's
   authentication data. Login and workspace loading retrieve only accessible
   reviews (all reviews for administrators), without other users' password

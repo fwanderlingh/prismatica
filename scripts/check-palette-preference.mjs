@@ -53,19 +53,19 @@ try {
   const persistedUser = () => JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, "utf8")).users.find(user => user.id === legacyUser.id);
   assert.equal(reloadUser().websitePalette, "teal", "legacy accounts keep the current Teal palette");
   assert.equal(persistedUser().websitePalette, "teal", "normalizing legacy state persists its palette default");
-  assert.equal(store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "coffee" }).currentUser.websitePalette, "coffee");
+  assert.equal((await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "coffee" })).currentUser.websitePalette, "coffee");
   assert.equal(persistedUser().websitePalette, "coffee", "Coffee is written to storage");
   assert.equal(reloadUser().websitePalette, "coffee", "Coffee survives a fresh state read");
   assert.equal(store.loginUser(legacyUser.email, password).currentUser.websitePalette, "coffee", "Coffee is restored on login");
   for (const changes of [{ name: "Updated Reviewer" }, { websiteTheme: "light" }, { websiteWidth: "full" }]) {
-    assert.equal(store.updateCurrentUserForUser(legacyUser.id, changes).currentUser.websitePalette, "coffee", "other profile changes preserve Coffee when palette is omitted");
+    assert.equal((await store.updateCurrentUserForUser(legacyUser.id, changes)).currentUser.websitePalette, "coffee", "other profile changes preserve Coffee when palette is omitted");
   }
   assert.equal(reloadUser().websiteTheme, "light");
   assert.equal(reloadUser().websiteWidth, "full");
-  store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "teal" });
+  await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "teal" });
   assert.equal(reloadUser().websitePalette, "teal", "switching back to Teal survives reload");
-  store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "coffee" });
-  store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "unknown-palette" });
+  await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "coffee" });
+  await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "unknown-palette" });
   assert.equal(reloadUser().websitePalette, "teal", "unsupported stored preferences use the existing Teal palette");
   assert.equal(reloadUser(secondUser.id).websitePalette, "teal", "another account retains its own preference");
 
@@ -129,7 +129,11 @@ try {
   };
   const { PATCH } = require(meFile);
   const patch = body => PATCH(new Request("http://localhost/api/me", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
-  assert.equal((await patch({ websitePalette: "coffee" })).currentUser.websitePalette, "coffee", "API forwards the saved palette");
+  const savedProfile = await patch({ websitePalette: "coffee", id: secondUser.id, isAdmin: true });
+  assert.deepEqual(Object.keys(savedProfile), ["currentUser"], "saving a preference returns only the account");
+  assert.deepEqual(savedProfile.currentUser, reloadUser(), "only the signed-in user's public profile is returned");
+  assert.equal(savedProfile.currentUser.websitePalette, "coffee", "API forwards the saved palette");
+  assert.equal(savedProfile.currentUser.isAdmin, false);
   assert.equal((await patch({ organization: "Updated University" })).currentUser.websitePalette, "coffee", "account saves omit and preserve palette");
   assert.equal((await patch({ websitePalette: { invalid: true } })).currentUser.websitePalette, "coffee", "nonstring API values are ignored consistently with other preferences");
   assert.equal((await patch({ websitePalette: "teal" })).currentUser.websitePalette, "teal");
@@ -201,7 +205,7 @@ try {
   const app = findFunction(program.body, "PrismaReviewApp");
   const sourceText = node => source.slice(node.start, node.end);
   const preferenceEffects = app.body.body.filter(node => node.type === "ExpressionStatement" && ["useEffect", "useLayoutEffect"].includes(node.expression?.callee?.name))
-    .filter(node => sourceText(node).includes("setAccountForm(") || sourceText(node).includes("document.documentElement") || sourceText(node).includes("document.cookie"));
+    .filter(node => sourceText(node).includes("setAccountForm(") || sourceText(node).includes("setAccountMessage(") || sourceText(node).includes("document.documentElement") || sourceText(node).includes("document.cookie"));
   const effectCode = babel.core().transformSync(`${sourceText(findFunction(app.body.body, "updateAccount"))}\nfunction renderEffects({isAuthResolved, isAuthenticated, activeView, currentUser, accountForm}) {\n${preferenceEffects.map(sourceText).join("\n")}\n}`, {
     filename: "profile-preferences.ts", configFile: false, babelrc: false, presets: [babel.presetTypescript()]
   }).code;
@@ -223,14 +227,20 @@ try {
     document: { documentElement: { setAttribute: (name, value) => attributes.set(name, value), removeAttribute: name => attributes.delete(name) } },
     window: { location: { protocol: "https:" } },
     setAccountForm(value) { scope.accountForm = typeof value === "function" ? value(scope.accountForm) : value; changed = true; },
-    setAccountMessage: noop, setAccountMessageTarget: noop, setPendingAccountAction: value => { scope.pendingAccountAction = value; },
+    setAccountMessage: value => { scope.accountMessage = value; }, setAccountMessageTarget: noop, setPendingAccountAction: value => { scope.pendingAccountAction = value; },
     getErrorMessage: error => error.message,
     async apiRequest(url, options) {
       const body = JSON.parse(options.body);
       requests.push({ url, method: options.method, body });
       return await patch(body);
     },
-    applyAppState: payload => { scope.currentUser = payload.currentUser; changed = true; },
+    setUsers(update) {
+      const peer = reloadUser(secondUser.id);
+      const [other, saved] = update([peer, scope.currentUser]);
+      assert.equal(other, peer, "a profile save leaves other members alone");
+      scope.currentUser = saved;
+      changed = true;
+    },
     useEffect: (effect, dependencies) => scheduleEffect(pendingEffects, effect, dependencies),
     useLayoutEffect: (effect, dependencies) => scheduleEffect(pendingLayoutEffects, effect, dependencies)
   };
@@ -287,7 +297,7 @@ try {
   assert.deepEqual(render(), [{ palette: "teal", theme: "light" }], "an unchanged app-state refresh preserves an unsaved appearance preview");
   assert.equal(scope.accountForm.websitePalette, "teal", "app-state refreshes do not discard unsaved palette drafts");
   scope.activeView = "dashboard";
-  scope.currentUser = { ...reloadUser(), websiteTheme: "dark", websiteWidth: "limited" };
+  scope.currentUser = (await patch({ websiteTheme: "dark", websiteWidth: "limited" })).currentUser;
   render();
   assert.equal(attributes.get("data-palette"), "teal");
   assert.equal(attributes.get("data-theme"), "dark");
@@ -301,7 +311,7 @@ try {
     assert.match(write, /(?:^|;)\s*Secure(?:;|$)/i, "appearance cookies use Secure on HTTPS");
   }
   scope.activeView = "profile";
-  scope.accountForm = { ...scope.accountForm, websitePalette: "coffee" };
+  scope.accountForm = { ...scope.accountForm, websitePalette: "coffee", name: "Unsaved Name", currentPassword: "draft", newPassword: "draft-password" };
   render();
   assert.equal(attributes.get("data-palette"), "coffee", "Coffee previews immediately on the profile page");
   assert.equal(attributes.get("data-theme"), "dark", "palette preview preserves the selected light/dark mode");
@@ -314,15 +324,24 @@ try {
   render();
   await scope.updateAccount({ preventDefault: noop }, "preferences");
   render();
-  assert.equal(requests.at(-1).body.websitePalette, "coffee", "Save Preferences submits the selected palette");
+  assert.deepEqual(requests.at(-1).body, { websitePalette: "coffee" }, "Save Preferences sends only the edited preference");
+  assert.equal(scope.accountMessage, "Preferences saved.");
+  assert.equal(scope.accountForm.name, "Unsaved Name");
+  assert.equal(scope.accountForm.newPassword, "draft-password", "saving appearance preserves unsaved account fields");
   assert.equal(reloadUser().websitePalette, "coffee");
   assert.equal(cookieJar.get("prismatica_palette"), "coffee", "saving Coffee updates the initial-render preference");
+  const beforeNoop = requests.length;
+  await scope.updateAccount({ preventDefault: noop }, "preferences");
+  assert.equal(requests.length, beforeNoop, "saving unchanged preferences skips the request");
   scope.activeView = "dashboard";
   render();
   assert.equal(attributes.get("data-palette"), "coffee", "a saved palette stays active outside the profile");
-  scope.accountForm = { ...scope.accountForm, websitePalette: "teal" };
+  scope.accountForm = { ...scope.accountForm, websitePalette: "teal", currentPassword: "", newPassword: "" };
   await scope.updateAccount({ preventDefault: noop }, "account");
-  assert.equal(Object.hasOwn(requests.at(-1).body, "websitePalette"), false, "Save Account does not submit an unsaved palette preview");
+  render();
+  assert.deepEqual(requests.at(-1).body, { name: "Unsaved Name" }, "Save Account sends only changed account fields");
+  assert.equal(scope.accountMessage, "Account details saved.");
+  assert.equal(scope.accountForm.websitePalette, "teal", "saving the account preserves an unsaved appearance preview");
   assert.equal(reloadUser().websitePalette, "coffee");
   assert.equal(scope.currentUser.websiteWidth, "limited", "logout regression retains the signed-in user's limited-width preference");
   const beforeLogoutPaints = paintedWidths.length;
@@ -360,6 +379,13 @@ try {
   const restoredLayout = await RootLayout({ children: "Loading…" });
   assert.equal(restoredLayout.props["data-palette"], "coffee", "a reload begins in the account's saved Coffee palette");
   assert.equal(restoredLayout.props["data-theme"], undefined, "a reload in System appearance follows the OS preference");
+  scope.activeView = "profile";
+  scope.accountForm = { ...scope.accountForm, websiteTheme: "light" };
+  await scope.updateAccount({ preventDefault: noop }, "preferences");
+  render();
+  assert.deepEqual(requests.at(-1).body, { websiteTheme: "light" }, "changing the theme sends only the theme");
+  assert.equal(reloadUser().websiteTheme, "light");
+  assert.equal(cookieJar.get("prismatica_theme"), "light");
 
   const css = require("postcss").parse(fs.readFileSync(path.join(root, "app/globals.css"), "utf8"));
   function rootVariables(palette, theme, systemDark = false) {
