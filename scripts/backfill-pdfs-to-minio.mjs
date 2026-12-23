@@ -67,37 +67,47 @@ function readState() {
     const output = execFileSync(process.execPath, [postgresStateIoScriptPath(), "read"], {
       env: process.env,
       encoding: "utf8",
-      maxBuffer: 20 * 1024 * 1024
+      maxBuffer: Infinity
     }).trim();
     if (!output) {
       throw new Error("PostgreSQL state store returned no state.");
     }
-    return JSON.parse(output);
+    const state = JSON.parse(output);
+    if (!state.__storageRevision) throw new Error("PostgreSQL state has no revision. Cannot safely backfill PDFs.");
+    return { state, revision: state.__storageRevision };
   }
 
   const filePath = dataFilePath();
   if (!fs.existsSync(filePath)) {
     throw new Error(`State file not found: ${filePath}`);
   }
-  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  const raw = fs.readFileSync(filePath, "utf8");
+  return { state: JSON.parse(raw), revision: crypto.createHash("sha256").update(raw).digest("hex") };
 }
 
-function writeState(state) {
+function writeState(state, revision) {
+  const conflict = "The workspace changed during backfill. Rerun the backfill to update the remaining PDF references.";
   if (usePostgresStateStore()) {
-    execFileSync(process.execPath, [postgresStateIoScriptPath(), "write"], {
+    const output = execFileSync(process.execPath, [postgresStateIoScriptPath(), "write"], {
       env: process.env,
-      input: `${JSON.stringify(state)}\n`,
-      encoding: "utf8",
-      maxBuffer: 20 * 1024 * 1024
+      input: `${JSON.stringify({ ...state, __expectedRevision: revision })}\n`,
+      encoding: "utf8"
     });
+    if (JSON.parse(output).updated !== true) throw new Error(conflict);
     return;
   }
 
   const filePath = dataFilePath();
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-  fs.renameSync(tempPath, filePath);
+  try {
+    fs.writeFileSync(tempPath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    // Detect edits during upload. JSON mode still requires a single writer.
+    const latest = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+    if (latest !== revision) throw new Error(conflict);
+    fs.renameSync(tempPath, filePath);
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
 }
 
 function readMinioConfig() {
@@ -146,48 +156,34 @@ function reportPdfStorageDirectory(projectId) {
   return path.join(path.dirname(dataFilePath()), "pdfs", safeProjectId);
 }
 
-function reportPdfStoragePath(projectId, reportId, checksum, fileName) {
-  const safeReportId = slugify(reportId) || "report";
-  const extension = path.extname(fileName).toLowerCase() || ".pdf";
-  return path.join(reportPdfStorageDirectory(projectId), `${safeReportId}-${checksum}${extension}`);
-}
-
-function reportPdfObjectKey(projectId, reportId, checksum, fileName) {
-  const safeProjectId = slugify(projectId) || "project";
-  const safeReportId = slugify(reportId) || "report";
-  const extension = path.extname(fileName).toLowerCase() || ".pdf";
-  return `reports/${safeProjectId}/${safeReportId}-${checksum}${extension}`;
-}
-
-function resolveLocalStoragePath(report) {
-  const fileName = report.fileName || report.pdfName || "report.pdf";
-  const candidates = [
-    report.storagePath,
-    report.checksum ? reportPdfStoragePath(report.projectId, report.id, report.checksum, fileName) : ""
-  ];
-
-  for (const candidate of candidates) {
-    if (candidate && path.isAbsolute(candidate) && fs.existsSync(candidate)) {
-      return candidate;
-    }
-    if (candidate && !candidate.startsWith("reports/") && fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  if (!report.checksum) {
-    return "";
-  }
-
+function resolvePdfPaths(report, fileName) {
+  const safeProjectId = slugify(report.projectId) || "project";
   const safeReportId = slugify(report.id) || "report";
-  const prefix = `${safeReportId}-${report.checksum}.`;
   const directory = reportPdfStorageDirectory(report.projectId);
-  if (!fs.existsSync(directory)) {
-    return "";
+  const prefix = `${safeReportId}-${report.checksum}`;
+  const basename = path.basename(report.storagePath || "");
+  const objectPrefix = `reports/${safeProjectId}/`;
+
+  // A version identifies one upload, even when other uploads have identical bytes.
+  if (/-[a-f0-9]{64}-/i.test(basename)) {
+    if (!basename.startsWith(`${prefix}-`) ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.pdf$/i.test(basename.slice(prefix.length + 1))) {
+      return null;
+    }
+    const objectKey = objectPrefix + basename;
+    if (report.storagePath.startsWith("reports/") && report.storagePath !== objectKey) return null;
+    const localPath = path.join(directory, basename);
+    return fs.existsSync(localPath) ? { localPath, objectKey } : null;
   }
 
-  const matchedFile = fs.readdirSync(directory).find((fileName) => fileName.startsWith(prefix));
-  return matchedFile ? path.join(directory, matchedFile) : "";
+  const legacyName = prefix + (path.extname(fileName).toLowerCase() || ".pdf");
+  const objectKey = objectPrefix + legacyName;
+  for (const localPath of [report.storagePath, path.join(directory, legacyName)]) {
+    if (localPath && !localPath.startsWith("reports/") && fs.existsSync(localPath)) return { localPath, objectKey };
+  }
+  if (!fs.existsSync(directory)) return null;
+  const matchedFile = fs.readdirSync(directory).find((name) => name.startsWith(`${prefix}.`));
+  return matchedFile ? { localPath: path.join(directory, matchedFile), objectKey } : null;
 }
 
 function isObjectNotFoundError(error) {
@@ -234,7 +230,7 @@ async function run() {
   const options = parseArgs();
   const config = readMinioConfig();
   const client = createS3Client(config);
-  const state = readState();
+  const { state, revision } = readState();
   const reports = Array.isArray(state.reports) ? state.reports : [];
   const stats = {
     considered: 0,
@@ -257,13 +253,14 @@ async function run() {
       continue;
     }
 
-    const localPath = resolveLocalStoragePath(report);
-    if (!localPath) {
+    const paths = resolvePdfPaths(report, fileName);
+    if (!paths) {
       stats.skipped += 1;
       console.log(`skip ${report.id}: local PDF not found`);
       continue;
     }
 
+    const { localPath, objectKey } = paths;
     const buffer = fs.readFileSync(localPath);
     const checksum = crypto.createHash("sha256").update(buffer).digest("hex");
     if (checksum !== report.checksum) {
@@ -272,7 +269,6 @@ async function run() {
       continue;
     }
 
-    const objectKey = reportPdfObjectKey(report.projectId, report.id, checksum, fileName);
     const exists = !options.force && (await objectExists(client, config.bucket, objectKey));
     if (exists) {
       stats.alreadyPresent += 1;
@@ -291,7 +287,7 @@ async function run() {
   }
 
   if (!options.dryRun && stats.updatedState > 0) {
-    writeState(state);
+    writeState(state, revision);
   }
 
   console.log(

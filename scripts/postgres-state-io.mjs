@@ -248,6 +248,15 @@ async function ensureSchema(client) {
       payload JSONB NOT NULL
     );
 
+    -- Independent of the workspace snapshot. Full saves must leave queued
+    -- cleanup intact, even when the report or its project has been removed.
+    CREATE TABLE IF NOT EXISTS pdf_deletion_queue (
+      id TEXT PRIMARY KEY,
+      target TEXT NOT NULL,
+      job JSONB NOT NULL,
+      last_attempt TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
     CREATE TABLE IF NOT EXISTS workflow_events (
       id TEXT PRIMARY KEY,
       entity TEXT,
@@ -1426,6 +1435,68 @@ async function writeScreeningPatch(client, mutation) {
   }
 }
 
+async function enqueuePdfDeletion(client, job) {
+  await client.query(
+    "INSERT INTO pdf_deletion_queue (id, target, job) VALUES ($1, $2, $3::jsonb)",
+    [job.id, job.target, JSON.stringify(job)]
+  );
+}
+
+async function detachReportPdf(client, { userId, job, event }) {
+  const { projectId, reportId, report } = job;
+  await client.query("BEGIN");
+  try {
+    // Recheck membership under row locks and match the exact attachment that
+    // was authorized. An unrelated review edit does not invalidate this save.
+    const actor = (await client.query(
+      "SELECT is_admin, email_auth FROM app_users WHERE id = $1 FOR SHARE", [userId]
+    )).rows[0];
+    const settings = await client.query("SELECT transactional_email_enabled FROM auth_settings WHERE id = 1 FOR SHARE");
+    if (!actor || (settings.rows[0]?.transactional_email_enabled && actor.email_auth?.verificationRequired)) {
+      await client.query("ROLLBACK");
+      return { updated: false, status: 401, error: "Your session is no longer valid. Sign in again." };
+    }
+    const access = await client.query(
+      `SELECT id FROM review_projects WHERE id = $1 AND (
+        $3::boolean OR COALESCE(owner_id, payload->>'ownerId') = $2
+        OR COALESCE(owner_ids, payload->'ownerIds') @> jsonb_build_array($2::text)
+        OR COALESCE(member_ids, payload->'memberIds') @> jsonb_build_array($2::text)
+      ) FOR SHARE`, [projectId, userId, actor.is_admin]
+    );
+    if (!access.rowCount) {
+      await client.query("ROLLBACK");
+      return { updated: false, status: 403, error: "You do not have access to that project." };
+    }
+    const detached = await client.query(
+      `UPDATE review_reports SET
+         pdf_name = NULL, file_name = NULL, mime_type = NULL, size = NULL, checksum = NULL,
+         storage_path = NULL, uploaded_by_user_id = NULL, uploaded_by_user_name = NULL,
+         is_pdf_validated = FALSE, validation_notes = '[]'::jsonb,
+         payload = (COALESCE(payload, '{}'::jsonb) - ARRAY['pdfName','fileName','mimeType','size',
+           'checksum','storagePath','uploadedByUserId','uploadedByUserName'])
+           || '{"isPdfValidated":false,"validationNotes":[]}'::jsonb
+       WHERE id = $1 AND project_id = $2
+         AND COALESCE(checksum, payload->>'checksum', '') = $3
+         AND COALESCE(storage_path, payload->>'storagePath', '') = $4`,
+      [reportId, projectId, report.checksum || "", report.storagePath || ""]
+    );
+    if (detached.rowCount !== 1) {
+      await client.query("ROLLBACK");
+      return { updated: false, status: 409, error: "This PDF has changed. Refresh the page before deleting it." };
+    }
+    await enqueuePdfDeletion(client, job);
+    await appendWorkflowEvent(client, event);
+    await client.query("COMMIT");
+    return { updated: true };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    if (error?.code === "55P03" || error?.code === "40P01" || error?.code === "40001") {
+      return { updated: false, status: 409, error: "The report changed while saving. Please try again." };
+    }
+    throw error;
+  }
+}
+
 async function writeFullStateMutation(client, parsed) {
   let transactionOpen = false;
   try {
@@ -1446,6 +1517,7 @@ async function writeFullStateMutation(client, parsed) {
     await writeStudies(client, nextState);
     await writeReports(client, nextState);
     await writeReviewTables(client, nextState);
+    if (parsed.__replacedPdf) await enqueuePdfDeletion(client, parsed.__replacedPdf);
     const revision = await readStorageRevision(client);
     await client.query("COMMIT");
     transactionOpen = false;
@@ -1710,8 +1782,8 @@ async function writeUserRoleMutation(client, mutation) {
 
 async function run() {
   const action = process.argv[2];
-  if (!["read", "read-auth-config", "read-login-account", "read-session-account", "read-workspace-state", "read-import-state", "read-screening-state", "write", "write-screening-patch", "write-import-batch", "write-import-study", "write-dedup-decisions", "write-user-role"].includes(action)) {
-    throw new Error("Usage: node scripts/postgres-state-io.mjs <read|read-auth-config|read-login-account|read-session-account|read-workspace-state|read-import-state|read-screening-state|write|write-screening-patch|write-import-batch|write-import-study|write-dedup-decisions|write-user-role>");
+  if (!["read", "read-auth-config", "read-login-account", "read-session-account", "read-workspace-state", "read-import-state", "read-screening-state", "write", "write-screening-patch", "write-import-batch", "write-import-study", "write-dedup-decisions", "write-user-role", "detach-report-pdf"].includes(action)) {
+    throw new Error("Usage: node scripts/postgres-state-io.mjs <read|read-auth-config|read-login-account|read-session-account|read-workspace-state|read-import-state|read-screening-state|write|write-screening-patch|write-import-batch|write-import-study|write-dedup-decisions|write-user-role|detach-report-pdf>");
   }
 
   const databaseUrl = process.env.DATABASE_URL;
@@ -1751,6 +1823,10 @@ async function run() {
     }
 
     const parsed = JSON.parse(raw);
+    if (action === "detach-report-pdf") {
+      process.stdout.write(JSON.stringify(await detachReportPdf(client, parsed)));
+      return;
+    }
     if (action === "read-login-account" || action === "read-session-account") {
       const identifier = action === "read-login-account" ? parsed.email : parsed.userId;
       process.stdout.write(JSON.stringify(await readAuthAccount(client, action, identifier, parsed.excludedUserIds)));

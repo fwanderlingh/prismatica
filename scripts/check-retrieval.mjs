@@ -173,8 +173,39 @@ try {
   assert.equal(currentReport(payload).retrievalStatus, 'retrieved');
   assert.ok(currentReport(payload).storagePath.startsWith(temp));
   assert.throws(() => update({ retrievalStatus: 'not_retrieved' }), /must remain retrieved/);
-  await store.deleteReportPdfForUser(admin.id, project.id, report.id);
+  const uploadedPath = currentReport(payload).storagePath;
+  const originalRename = fs.renameSync;
+  try {
+    fs.renameSync = (from, to) => {
+      if (to === process.env.PRISMATICA_DATA_FILE && JSON.parse(fs.readFileSync(from)).pendingPdfDeletions?.length) {
+        throw new Error('simulated state write failure');
+      }
+      return originalRename(from, to);
+    };
+    await assert.rejects(store.deleteReportPdfForUser(admin.id, project.id, report.id), /simulated state write failure/);
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  assert.deepEqual(fs.readFileSync(uploadedPath), pdf);
+  assert.equal(currentReport(store.getAppStateForUser(admin.id)).storagePath, uploadedPath);
+  const originalUnlink = fs.unlinkSync;
+  try {
+    fs.unlinkSync = file => {
+      if (file === uploadedPath) throw new Error('simulated busy file');
+      return originalUnlink(file);
+    };
+    const detached = await store.deleteReportPdfForUser(admin.id, project.id, report.id);
+    assert.match(detached.message, /cleanup.*pending/i);
+    assert.equal(currentReport(detached).retrievalStatus, 'retrieved');
+  } finally {
+    fs.unlinkSync = originalUnlink;
+  }
+  assert.ok(fs.existsSync(uploadedPath));
+  await assert.rejects(store.getReportPdfForUser(admin.id, project.id, report.id), { status: 404 });
   update({ retrievalStatus: 'not_retrieved' });
+  await store.retryPendingPdfDeletions();
+  assert.ok(!fs.existsSync(uploadedPath));
+  assert.equal(currentReport(store.getAppStateForUser(admin.id)).retrievalStatus, 'not_retrieved');
 
   const reports = ['not_sought', 'sought', 'retrieved', 'not_retrieved'].map((retrievalStatus, index) => ({ ...report, id: `report-${index}`, retrievalStatus }));
   const counts = selectors.getCountsForProject(project, [study], reports);
@@ -226,8 +257,8 @@ try {
   try {
     process.env.PRISMATICA_STORAGE_MODE = 'postgres';
     childProcess.execFileSync = (_file, args) => {
-      assert.equal(args[1], 'read', 'reading a stale stage must not rewrite the database');
-      return JSON.stringify(staleState);
+      assert.equal(args[1], 'read-workspace-state', 'reading a stale stage must not rewrite the database');
+      return JSON.stringify({ ready: true, state: staleState });
     };
     assert.equal(store.getAppStateForUser(admin.id).projects[0].stage, 'screening');
     staleState.projects[0].requireSequentialPhases = false;

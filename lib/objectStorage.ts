@@ -153,7 +153,9 @@ class MinioObjectStorage implements ObjectStorage {
   }
 
   async deleteObject(key: string) {
-    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), {
+      abortSignal: AbortSignal.timeout(15_000)
+    });
   }
 
   async *listObjects(prefix: string) {

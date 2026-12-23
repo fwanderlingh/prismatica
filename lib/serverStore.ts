@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "util";
 import { normalizeAuditHistoryLimit } from "./auditHistory";
 import type { AppAuthSettings, AppReviewSettings, AppMutationPayload, AppStatePayload, PublicAuthConfigPayload } from "./apiTypes";
 import { createPdfStorageAdapter } from "./pdfStorage";
+import { acknowledgePdfDeletion, claimPdfDeletions, pdfDeletionJob, pdfDeletionTarget, type PdfDeletionJob } from "./pdfDeletionQueue";
 import { fetchPublicPdf, RemotePdfSizeError } from "./remotePdf";
 import { collectStorageInfo } from "./storageInfo";
 import { getInfrastructureInfo } from "./infrastructure";
@@ -71,6 +72,7 @@ type PersistedState = {
   screeningCheckouts: ScreeningCheckout[];
   events: WorkflowEvent[];
   dedupCandidates: DedupCandidate[];
+  pendingPdfDeletions?: PdfDeletionJob[];
 };
 
 type StorageSnapshot = Partial<PersistedState> & { __storageRevision?: string };
@@ -188,7 +190,7 @@ function postgresStateIoScriptPath() {
 }
 
 function runPostgresStateIo(
-  action: "read" | "read-auth-config" | "read-login-account" | "read-session-account" | "read-workspace-state" | "read-import-state" | "read-screening-state" | "write" | "write-import-batch" | "write-import-study" | "write-dedup-decisions" | "write-user-role" | "write-screening-patch",
+  action: "read" | "read-auth-config" | "read-login-account" | "read-session-account" | "read-workspace-state" | "read-import-state" | "read-screening-state" | "write" | "write-import-batch" | "write-import-study" | "write-dedup-decisions" | "write-user-role" | "write-screening-patch" | "detach-report-pdf",
   payload?: unknown
 ) {
   try {
@@ -377,6 +379,7 @@ function readState(): PersistedState {
   }
 
   const parsed = JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ filePath, "utf8")) as Partial<PersistedState>;
+  if (parsed.pendingPdfDeletions?.length) schedulePdfDeletionRetry();
   const normalized = normalizeState(parsed);
   if (JSON.stringify(parsed) !== JSON.stringify(normalized)) writeState(normalized);
   return normalized;
@@ -396,13 +399,15 @@ function readWorkspaceState(userId: string): PersistedState {
   return state;
 }
 
-function writeState(state: PersistedState) {
+function writeState(state: PersistedState, replacedPdf?: PdfDeletionJob) {
   if (readOnlyWorkspaceStates.has(state)) throw new Error("Cannot write a read-only workspace snapshot.");
   if (usePostgresStateStore()) {
     const serializedResult = runPostgresStateIo("write", {
       ...state,
-      __expectedRevision: storageRevisions.get(state)
+      __expectedRevision: storageRevisions.get(state),
+      __replacedPdf: replacedPdf
     });
+    if (replacedPdf && !serializedResult) throw new Error("PostgreSQL did not confirm the PDF replacement.");
     if (serializedResult) {
       const result = JSON.parse(serializedResult) as { updated: boolean; revision?: string };
       if (!result.updated) {
@@ -413,6 +418,11 @@ function writeState(state: PersistedState) {
     return;
   }
 
+  if (replacedPdf) (state.pendingPdfDeletions ??= []).push(replacedPdf);
+  writeJsonState(state);
+}
+
+function writeJsonState(state: Partial<PersistedState>) {
   const filePath = dataFilePath();
   fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -886,6 +896,7 @@ function normalizeState(state: Partial<PersistedState>, rebuildDerivedState = tr
 
   const normalizedState: PersistedState = {
     version: 1,
+    pendingPdfDeletions: state.pendingPdfDeletions,
     authSettings,
     reviewSettings,
     users: users.map((user) => {
@@ -3787,6 +3798,7 @@ export async function uploadReportPdfForUser(
 
   assertPdfInputWithinSizeLimit(input.contentBase64 ?? "", state.reviewSettings, input.size);
   const buffer = Buffer.from(input.contentBase64 ?? "", "base64");
+  const fileVersion = usePostgresStateStore() ? undefined : fs.statSync(/*turbopackIgnore: true*/ dataFilePath(), { bigint: true });
   await storeReportPdfBuffer(state, projectId, reportId, {
     buffer,
     declaredSize: input.size,
@@ -3799,34 +3811,105 @@ export async function uploadReportPdfForUser(
 
   appendEvent(state, currentUser.name, `Uploaded PDF ${fileName}`, reportId);
   syncProjectWorkflowCounts(state, projectId);
-  writeState(state);
+  // A concurrent delete during the upload must not be undone by this snapshot.
+  if (fileVersion) {
+    const latest = fs.statSync(/*turbopackIgnore: true*/ dataFilePath(), { bigint: true });
+    if (latest.ino !== fileVersion.ino || latest.mtimeNs !== fileVersion.mtimeNs) {
+      throw new ApiError("The workspace changed while uploading. Refresh the page and try again.", 409);
+    }
+  }
+  const replaced = pdfDeletionJob(report, pdfDeletionTarget(pdfStorage, dataFilePath()));
+  writeState(state, replaced);
+  if (replaced) await finishPdfDeletion(replaced);
   return buildPayload(state, userId);
 }
 
-export async function deleteReportPdfForUser(userId: string, projectId: string, reportId: string, expectedChecksum?: string): Promise<AppMutationPayload> {
-  const state = readState();
+async function finishPdfDeletion(job: PdfDeletionJob) {
+  try {
+    if (job.target !== pdfDeletionTarget(pdfStorage, dataFilePath())) return false;
+    await pdfStorage.deletePdf(job);
+    if (usePostgresStateStore()) {
+      await acknowledgePdfDeletion(job);
+    } else {
+      // Another request may have edited the workspace while storage was busy.
+      const latest = readStateFromJsonFile(dataFilePath());
+      if (latest?.pendingPdfDeletions?.some(item => item.id === job.id)) {
+        latest.pendingPdfDeletions = latest.pendingPdfDeletions.filter(item => item.id !== job.id);
+        writeJsonState(latest);
+      }
+    }
+    return true;
+  } catch {
+    // The detach has committed. Retain the job, including on an uncertain
+    // acknowledgement, and never reconstruct the old attachment from memory.
+    console.warn(`PDF cleanup is pending for job ${job.id}.`);
+    schedulePdfDeletionRetry();
+    return false;
+  }
+}
+
+export async function retryPendingPdfDeletions(scheduled = false) {
+  const target = pdfDeletionTarget(pdfStorage, dataFilePath());
+  const jobs = usePostgresStateStore()
+    ? await claimPdfDeletions(target, scheduled)
+    : (readStateFromJsonFile(dataFilePath())?.pendingPdfDeletions ?? []).filter(job => job.target === target);
+  for (const job of jobs) await finishPdfDeletion(job);
+}
+
+const cleanupWorker = globalThis as typeof globalThis & { __prismaticaPdfRetry?: NodeJS.Timeout };
+
+export function schedulePdfDeletionRetry() {
+  if (cleanupWorker.__prismaticaPdfRetry) return;
+  cleanupWorker.__prismaticaPdfRetry = setTimeout(async () => {
+    delete cleanupWorker.__prismaticaPdfRetry;
+    try {
+      await retryPendingPdfDeletions(true);
+    } catch {
+      console.warn("Could not check the PDF cleanup queue. Retrying in one minute.");
+      schedulePdfDeletionRetry();
+    }
+    if (usePostgresStateStore()) schedulePdfDeletionRetry();
+  }, 60_000);
+  cleanupWorker.__prismaticaPdfRetry.unref();
+}
+
+export async function deleteReportPdfForUser(
+  userId: string, projectId: string, reportId: string, expectedChecksum?: string, expectedStoragePath?: string
+): Promise<AppMutationPayload> {
+  const state = readWorkspaceState(userId);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
   const report = state.reports.find((candidate) => candidate.id === reportId && candidate.projectId === projectId);
   if (!report) throw new ApiError("Report not found.", 404);
-  if (expectedChecksum && report.checksum !== expectedChecksum) {
+  if ((expectedChecksum !== undefined && (report.checksum ?? "") !== expectedChecksum) ||
+      (expectedStoragePath !== undefined && (report.storagePath ?? "") !== expectedStoragePath)) {
     throw new ApiError("This PDF has been replaced. Refresh the page before deleting it.", 409);
   }
-  await pdfStorage.deletePdf({ report, projectId, reportId });
+  const job = pdfDeletionJob(report, pdfDeletionTarget(pdfStorage, dataFilePath()));
+  if (!job) return { ...buildPayload(state, userId), message: "No PDF is attached." };
   const fileName = report.fileName || report.pdfName || "report.pdf";
   state.reports = state.reports.map((candidate) => candidate.id === reportId && candidate.projectId === projectId
     ? { ...candidate, fileName: undefined, pdfName: undefined, mimeType: undefined, size: undefined,
         checksum: undefined, storagePath: undefined, uploadedByUserId: undefined, uploadedByUserName: undefined,
         isPdfValidated: false, validationNotes: [] }
     : candidate);
-  appendEvent(state, currentUser.name, `Deleted PDF ${fileName}`, reportId);
-  writeState(state);
-  return { ...buildPayload(state, userId), message: "PDF deleted." };
+  appendEvent(state, currentUser.name, `Deleted PDF ${fileName}`, reportId, userId);
+  if (usePostgresStateStore()) {
+    const result = JSON.parse(runPostgresStateIo("detach-report-pdf", { userId, job, event: state.events[0] }));
+    if (!result.updated) throw new ApiError(result.error ?? "The PDF has changed.", result.status ?? 409);
+  } else {
+    writeState(state, job);
+  }
+  const removed = await finishPdfDeletion(job);
+  return {
+    ...buildPayload(state, userId),
+    message: removed ? "PDF deleted." : "PDF detached. Storage cleanup is pending and will retry automatically."
+  };
 }
 
 export async function getReportPdfForUser(userId: string, projectId: string, reportId: string) {
-  const state = readState();
+  const state = readWorkspaceState(userId);
   requireProjectMember(state, projectId, userId);
   const report = state.reports.find((candidate) => candidate.id === reportId && candidate.projectId === projectId);
   if (!report) {
@@ -3835,14 +3918,6 @@ export async function getReportPdfForUser(userId: string, projectId: string, rep
   const storedPdf = await pdfStorage.readPdf({ report, projectId, reportId });
   if (!storedPdf) {
     throw new ApiError("PDF file is not available for this report.", 404);
-  }
-
-  const storagePath = storedPdf.storagePath;
-  if (storagePath !== report.storagePath) {
-    state.reports = state.reports.map((candidate) =>
-      candidate.id === reportId && candidate.projectId === projectId ? { ...candidate, storagePath } : candidate
-    );
-    writeState(state);
   }
 
   return {

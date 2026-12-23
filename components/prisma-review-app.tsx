@@ -3328,12 +3328,13 @@ export function PrismaReviewApp() {
     applyAppState(payload);
   }
 
-  async function deletePdfForReport(reportId: string, checksum?: string) {
+  async function deletePdfForReport(reportId: string, checksum: string, storagePath: string) {
     const payload = await apiRequest<AppMutationPayload>(`/api/projects/${encodeURIComponent(selectedProject.id)}/reports/${encodeURIComponent(reportId)}/pdf`, {
       method: "DELETE",
-      body: JSON.stringify({ checksum })
+      body: JSON.stringify({ checksum, storagePath })
     });
     applyAppState(payload);
+    return payload.message;
   }
 
   function renderActiveView() {

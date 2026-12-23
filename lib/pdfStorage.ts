@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import fs from "fs";
 import path from "path";
 import { createObjectStorageFromEnv } from "./objectStorage";
@@ -13,7 +14,7 @@ export type ReportPdfLocationInput = {
 };
 
 export type ReportPdfReadInput = {
-  report: Report;
+  report: Pick<Report, "fileName" | "pdfName" | "checksum" | "storagePath">;
   projectId: string;
   reportId: string;
 };
@@ -54,17 +55,37 @@ function reportPdfStorageDirectory(dataFileResolver: () => string, projectId: st
   return path.join(path.dirname(dataFileResolver()), "pdfs", safeProjectId);
 }
 
-function reportPdfStoragePath(dataFileResolver: () => string, projectId: string, reportId: string, checksum: string, fileName: string) {
+function pdfBasename(reportId: string, checksum: string, fileName: string, version?: string) {
   const safeReportId = slugify(reportId) || "report";
   const extension = path.extname(fileName).toLowerCase() || ".pdf";
-  return path.join(reportPdfStorageDirectory(dataFileResolver, projectId), `${safeReportId}-${checksum}${extension}`);
+  return `${safeReportId}-${checksum}${version ? `-${version}` : ""}${extension}`;
 }
 
-function reportPdfObjectKey(projectId: string, reportId: string, checksum: string, fileName: string) {
-  const safeProjectId = slugify(projectId) || "project";
-  const safeReportId = slugify(reportId) || "report";
-  const extension = path.extname(fileName).toLowerCase() || ".pdf";
-  return `reports/${safeProjectId}/${safeReportId}-${checksum}${extension}`;
+// A retry for an older attachment must never delete a later upload of the
+// same bytes. Only legacy attachments use the checksum alone as their key.
+function versionedBasename({ reportId, report }: ReportPdfReadInput) {
+  if (!report.storagePath || !report.checksum) return "";
+  const name = path.basename(report.storagePath);
+  const prefix = `${slugify(reportId) || "report"}-${report.checksum}-`;
+  return name.startsWith(prefix) && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.pdf$/i.test(name.slice(prefix.length))
+    ? name : "";
+}
+
+function objectKeys(input: ReportPdfReadInput) {
+  const { projectId, reportId, report } = input;
+  const directory = `reports/${slugify(projectId) || "project"}/`;
+  const keys = new Set<string>();
+  if (report.storagePath && !path.isAbsolute(report.storagePath)) {
+    if (!report.storagePath.startsWith(`${directory}${slugify(reportId) || "report"}-`)) {
+      throw new Error("PDF object key does not belong to this report.");
+    }
+    keys.add(report.storagePath);
+  }
+  if (report.checksum) {
+    const name = versionedBasename(input) || pdfBasename(reportId, report.checksum, report.fileName || report.pdfName || "report.pdf");
+    keys.add(directory + name);
+  }
+  return keys;
 }
 
 function minioLocalFallbackEnabled() {
@@ -72,11 +93,18 @@ function minioLocalFallbackEnabled() {
   return value.toLowerCase() !== "false";
 }
 
-function resolveLocalStoragePath(dataFileResolver: () => string, report: Report, projectId: string, reportId: string) {
+function resolveLocalStoragePath(dataFileResolver: () => string, input: ReportPdfReadInput) {
+  const { report, projectId, reportId } = input;
+  const directory = reportPdfStorageDirectory(dataFileResolver, projectId);
+  const version = versionedBasename(input);
+  if (version) {
+    const exactPath = path.join(directory, version);
+    return fs.existsSync(/*turbopackIgnore: true*/ exactPath) ? exactPath : "";
+  }
   const candidates = [
-    report.storagePath,
+    report.storagePath && !report.storagePath.startsWith("reports/") ? report.storagePath : "",
     report.checksum
-      ? reportPdfStoragePath(dataFileResolver, projectId, reportId, report.checksum, report.fileName || report.pdfName || "report.pdf")
+      ? path.join(directory, pdfBasename(reportId, report.checksum, report.fileName || report.pdfName || "report.pdf"))
       : ""
   ];
   const seen = new Set<string>();
@@ -95,7 +123,6 @@ function resolveLocalStoragePath(dataFileResolver: () => string, report: Report,
 
   const safeReportId = slugify(reportId) || "report";
   const prefix = `${safeReportId}-${report.checksum}.`;
-  const directory = reportPdfStorageDirectory(dataFileResolver, projectId);
   if (!fs.existsSync(/*turbopackIgnore: true*/ directory)) {
     return "";
   }
@@ -108,14 +135,15 @@ function createLocalPdfStorage(options: PdfStorageOptions): PdfStorageAdapter {
   return {
     provider: "local",
     buildStoragePath(input) {
-      return reportPdfStoragePath(options.dataFilePath, input.projectId, input.reportId, input.checksum, input.fileName);
+      return path.join(reportPdfStorageDirectory(options.dataFilePath, input.projectId),
+        pdfBasename(input.reportId, input.checksum, input.fileName, randomUUID()));
     },
     async writePdf(storagePath, buffer) {
       fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(storagePath), { recursive: true });
       fs.writeFileSync(/*turbopackIgnore: true*/ storagePath, buffer);
     },
     async readPdf(input) {
-      const storagePath = resolveLocalStoragePath(options.dataFilePath, input.report, input.projectId, input.reportId);
+      const storagePath = resolveLocalStoragePath(options.dataFilePath, input);
       if (!storagePath) {
         return null;
       }
@@ -126,10 +154,10 @@ function createLocalPdfStorage(options: PdfStorageOptions): PdfStorageAdapter {
       };
     },
     async deletePdf(input) {
-      const storagePath = resolveLocalStoragePath(options.dataFilePath, input.report, input.projectId, input.reportId);
+      const storagePath = resolveLocalStoragePath(options.dataFilePath, input);
       if (!storagePath) return;
-      const directory = fs.realpathSync(reportPdfStorageDirectory(options.dataFilePath, input.projectId));
-      const relativePath = path.relative(directory, fs.realpathSync(storagePath));
+      const directory = fs.realpathSync(/*turbopackIgnore: true*/ reportPdfStorageDirectory(options.dataFilePath, input.projectId));
+      const relativePath = path.relative(directory, fs.realpathSync(/*turbopackIgnore: true*/ storagePath));
       if (relativePath.startsWith(`..${path.sep}`) || relativePath === ".." || path.isAbsolute(relativePath)) {
         throw new Error("PDF storage path is outside the project directory.");
       }
@@ -146,7 +174,7 @@ function createMinioPdfStorage(options: PdfStorageOptions): PdfStorageAdapter {
   return {
     provider: "minio",
     buildStoragePath(input) {
-      return reportPdfObjectKey(input.projectId, input.reportId, input.checksum, input.fileName);
+      return `reports/${slugify(input.projectId) || "project"}/${pdfBasename(input.reportId, input.checksum, input.fileName, randomUUID())}`;
     },
     async writePdf(storagePath, buffer, metadata) {
       await objectStorage.putObject({
@@ -161,40 +189,12 @@ function createMinioPdfStorage(options: PdfStorageOptions): PdfStorageAdapter {
       });
     },
     async deletePdf(input) {
-      const prefix = `reports/${slugify(input.projectId) || "project"}/${slugify(input.reportId) || "report"}-`;
-      const keys = new Set<string>();
-      if (input.report.storagePath && !path.isAbsolute(input.report.storagePath)) {
-        if (!input.report.storagePath.startsWith(prefix)) {
-          throw new Error("PDF object key does not belong to this report.");
-        }
-        keys.add(input.report.storagePath);
-      }
-      if (input.report.checksum) {
-        keys.add(this.buildStoragePath({
-          projectId: input.projectId,
-          reportId: input.reportId,
-          checksum: input.report.checksum,
-          fileName: input.report.fileName || input.report.pdfName || "report.pdf"
-        }));
-      }
-      for (const key of keys) await objectStorage.deleteObject(key);
+      for (const key of objectKeys(input)) await objectStorage.deleteObject(key);
       // Remove migration copies as well so enabling fallback cannot restore a deleted PDF.
       await localStorage.deletePdf(input);
     },
     async readPdf(input) {
-      const candidates = [
-        input.report.storagePath,
-        input.report.checksum
-          ? this.buildStoragePath({
-              projectId: input.projectId,
-              reportId: input.reportId,
-              checksum: input.report.checksum,
-              fileName: input.report.fileName || input.report.pdfName || "report.pdf"
-            })
-          : ""
-      ].filter(Boolean) as string[];
-
-      for (const key of candidates) {
+      for (const key of objectKeys(input)) {
         const exists = await objectStorage.hasObject(key);
         if (!exists) {
           continue;

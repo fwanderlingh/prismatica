@@ -35,7 +35,15 @@ export async function DELETE(request: Request, context: { params: Promise<{ proj
     const userId = await requireSessionUserId();
     const { projectId, reportId } = await context.params;
     const body = await readJsonBody(request);
-    return jsonOk(await deleteReportPdfForUser(userId, projectId, reportId, typeof body.checksum === "string" ? body.checksum : undefined));
+    return jsonOk(
+      await deleteReportPdfForUser(
+        userId,
+        projectId,
+        reportId,
+        typeof body.checksum === "string" ? body.checksum : undefined,
+        typeof body.storagePath === "string" ? body.storagePath : undefined
+      )
+    );
   } catch (error) {
     return jsonError(error);
   }

@@ -19,7 +19,7 @@ type PdfUploadSectionProps = {
   studies: Study[];
   maxSizeMb: number;
   uploadPdf: (reportId: string, file: File) => Promise<void>;
-  deletePdf: (reportId: string, checksum?: string) => Promise<void>;
+  deletePdf: (reportId: string, checksum: string, storagePath: string) => Promise<string | undefined>;
   onBack: () => void;
 };
 
@@ -107,8 +107,8 @@ export function PdfUploadSection({ projectId, projectTitle, reports, studies, ma
     setDeletingReportId(report.id);
     setDeleteResult(null);
     try {
-      await deletePdf(report.id, report.checksum);
-      setDeleteResult({ success: true, message: `Deleted ${report.fileName}.` });
+      const message = await deletePdf(report.id, report.checksum ?? "", report.storagePath ?? "");
+      setDeleteResult({ success: true, message: message || `Deleted ${report.fileName}.` });
     } catch (error) {
       setDeleteResult({ success: false, message: error instanceof Error ? error.message : "Could not delete the PDF. Please try again." });
     } finally {

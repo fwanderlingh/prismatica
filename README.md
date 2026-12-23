@@ -356,8 +356,26 @@ a rebuild before restarting.
 Set `PRISMATICA_OBJECT_STORAGE_PROVIDER=minio` with the `PRISMATICA_S3_*` variables above to store new PDF uploads in MinIO or another S3-compatible service. Object keys use:
 
 ```text
-reports/<project-id>/<report-id>-<sha256>.<extension>
+reports/<project-id>/<report-id>-<sha256>-<upload-uuid>.pdf
 ```
+
+Each upload has a unique key so a delayed deletion cannot remove a newer copy
+of the same PDF. Existing checksum-only keys remain readable.
+
+Deleting a PDF commits the removal of its report reference, the audit entry
+and a cleanup job together. The server then removes the file and any local
+migration copy. A database rollback leaves the original PDF available. If
+storage is unavailable after commit, the report stays detached and the UI
+shows that cleanup is pending. Replacing a PDF also queues the old version.
+Neither operation clears full-text decisions.
+
+The running Next.js server retries cleanup automatically, including after a
+restart. PostgreSQL creates `pdf_deletion_queue` during schema initialization
+and checks up to ten eligible jobs per minute. JSON mode stores jobs in the
+state file. Jobs are scoped to the storage provider and data directory, plus
+the endpoint and bucket for MinIO. Drain pending jobs before changing these
+settings. Run `npm run check:pdf-deletion` with PostgreSQL tools installed to
+test rollback, retries, replacement races and backfill with isolated fixtures.
 
 During migration, MinIO mode still reads from the local PDF folder when an object is missing. Disable that fallback after backfill and verification:
 

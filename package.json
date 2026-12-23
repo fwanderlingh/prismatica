@@ -33,6 +33,7 @@
     "check:exclusion-reasons": "node scripts/check-exclusion-reason-correction.mjs",
     "check:import-concurrency": "node scripts/check-import-concurrency.mjs",
     "check:retrieval": "node scripts/check-retrieval.mjs",
+    "check:pdf-deletion": "node scripts/check-pdf-deletion.mjs && node scripts/check-pdf-backfill.mjs",
     "check:pdf-security": "node scripts/check-pdf-retrieval-security.mjs",
     "check:presence": "node scripts/check-presence.mjs",
     "check:storage": "node scripts/check-storage.mjs",
