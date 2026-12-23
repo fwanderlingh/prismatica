@@ -39,6 +39,7 @@ import {
   reportQueue,
   reviewProjects,
   type AppUser,
+  type WorkspaceUser,
   screeningStudies,
   type DedupCandidate,
   type Decision,
@@ -398,7 +399,7 @@ type ExtractionTemplateForm = {
 };
 
 type ProjectUserStats = {
-  user: AppUser;
+  user: WorkspaceUser;
   importedRecords: number;
   duplicatePairsResolved: number;
   screened: number;
@@ -503,6 +504,20 @@ const guestUser: AppUser = {
   websiteTheme: "system"
 };
 
+class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number, readonly maintenance: boolean) {
+    super(message);
+  }
+}
+
+function isWorkspacePayload(value: AppStatePayload) {
+  return typeof value?.currentUser?.id === "string" && typeof value.currentUser.email === "string" && Array.isArray(value.users) &&
+    value.users.some(user => user?.id === value.currentUser.id && typeof user.email === "string") &&
+    [value.projects, value.imports, value.studies, value.reports, value.extractionTemplates,
+      value.extractionResponses, value.extractionConsensus, value.decisions, value.workflowConflicts,
+      value.events, value.dedupCandidates].every(Array.isArray);
+}
+
 async function apiRequest<T>(url: string, init?: RequestInit, onProgress?: (progress: LoadingProgress) => void): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) {
@@ -513,10 +528,12 @@ async function apiRequest<T>(url: string, init?: RequestInit, onProgress?: (prog
   onProgress?.({ label: "Receiving workspace data", detail: "Loading your reviews, citations, and decisions." });
   const payload = (await response.json().catch(() => ({}))) as T | ApiErrorPayload;
   if (!response.ok) {
-    if (response.status === 503 && (payload as ApiErrorPayload).maintenance && window.location.pathname !== "/sign-in") {
+    const failure = payload as ApiErrorPayload | null;
+    const maintenance = response.status === 503 && failure?.maintenance === true;
+    if (maintenance && window.location.pathname !== "/sign-in") {
       window.location.replace("/maintenance");
     }
-    throw new Error((payload as ApiErrorPayload).error || "The server request failed.");
+    throw new ApiRequestError(failure?.error || "The server request failed.", response.status, maintenance);
   }
 
   return payload as T;
@@ -565,7 +582,7 @@ export function PrismaReviewApp() {
   const [websiteVisitCountLoading, setWebsiteVisitCountLoading] = useState(false);
   const websiteVisitRequestStarted = useRef(false);
   const [pendingAuthAction, setPendingAuthAction] = useState<"login" | "register" | "logout" | null>(null);
-  const [users, setUsers] = useState<AppUser[]>([]);
+  const [users, setUsers] = useState<WorkspaceUser[]>([]);
   const [authSettings, setAuthSettings] = useState<AppAuthSettings>(defaultAuthSettings);
   const [maintenanceEnabled, setMaintenanceEnabled] = useState(false);
   const [authSettingsMessage, setAuthSettingsMessage] = useState("");
@@ -678,6 +695,8 @@ export function PrismaReviewApp() {
   const [isImportingCitation, setIsImportingCitation] = useState(false);
   const [importProgress, setImportProgress] = useState<LoadingProgress | null>(null);
   const [workspaceProgress, setWorkspaceProgress] = useState<LoadingProgress>({ label: "Loading your workspace", detail: "Waiting for your reviews and permissions from the server." });
+  const [workspaceLoadFailed, setWorkspaceLoadFailed] = useState(false);
+  const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
   const [selectedImportId, setSelectedImportId] = useState("");
   const [isImportEditorOpen, setIsImportEditorOpen] = useState(false);
   const [importDetailFeedback, setImportDetailFeedbackState] = useState<(FeedbackMessage & { projectId: string; importId: string }) | null>(null);
@@ -740,7 +759,8 @@ export function PrismaReviewApp() {
     loadAuthConfig
   });
 
-  const currentUser = users.find((user) => user.id === currentUserId) ?? users[0] ?? guestUser;
+  const accountProfiles = useMemo(() => users.filter((user): user is AppUser => user.email !== undefined), [users]);
+  const currentUser = accountProfiles.find((user) => user.id === currentUserId) ?? guestUser;
   const homeView = currentUser.isAdmin ? "adminReviews" : "dashboard";
   useUserPresence(isAuthenticated ? currentUser.id : null);
   const { newProjectForm, canCreate, creationStatus, creationSummary, updateNewProjectForm, syncNewProjectUserContext, resetNewProjectForm } = useNewProjectState(currentUser);
@@ -756,13 +776,13 @@ export function PrismaReviewApp() {
           (user) =>
             user.id !== currentUser.id &&
             !newProjectForm.memberIds.includes(user.id) &&
-            (user.name.toLowerCase().includes(normalizedNewProjectMemberSearch) || user.email.toLowerCase().includes(normalizedNewProjectMemberSearch))
+            (user.name.toLowerCase().includes(normalizedNewProjectMemberSearch) || user.email?.toLowerCase().includes(normalizedNewProjectMemberSearch))
         )
         .slice(0, 8);
     },
     [currentUser.id, newProjectForm.memberIds, normalizedNewProjectMemberSearch, users]
   );
-  const canShowNewProjectInviteForm = Boolean(newProjectInviteDraft.email.trim()) && !users.some((user) => user.email.toLowerCase() === normalizeEmail(newProjectInviteDraft.email));
+  const canShowNewProjectInviteForm = Boolean(newProjectInviteDraft.email.trim()) && !users.some((user) => user.email?.toLowerCase() === normalizeEmail(newProjectInviteDraft.email));
   const userProjects = useMemo(
     () => (currentUser.isAdmin ? projects : projects.filter((project) => project.memberIds.includes(currentUser.id) || project.ownerIds.includes(currentUser.id) || project.ownerId === currentUser.id)),
     [currentUser.id, currentUser.isAdmin, projects]
@@ -780,7 +800,7 @@ export function PrismaReviewApp() {
         .filter(
           (user) =>
             !selectedProject.memberIds.includes(user.id) &&
-            (user.name.toLowerCase().includes(normalizedTeamUserSearch) || user.email.toLowerCase().includes(normalizedTeamUserSearch))
+            (user.name.toLowerCase().includes(normalizedTeamUserSearch) || user.email?.toLowerCase().includes(normalizedTeamUserSearch))
         )
         .slice(0, 8);
     },
@@ -1333,6 +1353,12 @@ export function PrismaReviewApp() {
     };
   }, [activeView, currentUser.isAdmin, isAuthResolved, isAuthenticated]);
 
+  function retryWorkspace() {
+    setWorkspaceLoadFailed(false);
+    setWorkspaceProgress({ label: "Loading your workspace", detail: "Retrying the connection." });
+    setWorkspaceAttempt((attempt) => attempt + 1);
+  }
+
   useEffect(() => {
     let isMounted = true;
 
@@ -1345,24 +1371,28 @@ export function PrismaReviewApp() {
         applyAppState(payload);
         setLoginEmail(payload.currentUser.email);
         setIsAuthenticated(true);
-      } catch {
-        if (isMounted) {
-          setWorkspaceProgress({ label: "Preparing sign-in", detail: "Loading sign-in options." });
-          await loadAuthConfig().catch(() => undefined);
-          setIsAuthenticated(false);
+      } catch (error) {
+        if (!isMounted) return;
+        // Maintenance blocks workspace requests but still permits admin sign-in.
+        const showSignIn = error instanceof ApiRequestError &&
+          (error.status === 401 || (error.maintenance && window.location.pathname === "/sign-in"));
+        if (!showSignIn) {
+          setWorkspaceLoadFailed(true);
+          return;
         }
-      } finally {
-        if (isMounted) {
-          setIsAuthResolved(true);
-        }
+        setWorkspaceProgress({ label: "Preparing sign-in", detail: "Loading sign-in options." });
+        await loadAuthConfig().catch(() => undefined);
+        if (!isMounted) return;
+        setIsAuthenticated(false);
       }
+      setIsAuthResolved(true);
     }
 
     loadServerSession();
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [workspaceAttempt]);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -1817,7 +1847,7 @@ export function PrismaReviewApp() {
 
   if (!isAuthResolved || (isAuthenticated && normalizePathname(pathname ?? "") === "/sign-in")) {
     return (
-      <main className="loginShell" aria-busy="true" aria-live="polite">
+      <main className="loginShell" aria-busy={!workspaceLoadFailed} aria-live="polite">
         <section className="loginPanel authLoadingPanel">
           <div className="brandBlock loginBrand">
             <div className="brandMark brandMarkImage">
@@ -1828,16 +1858,25 @@ export function PrismaReviewApp() {
               <span>{BRAND_TAGLINE}</span>
             </div>
           </div>
-          <div className="authLoadingBody">
-            <span className="authLoadingSpinner" aria-hidden="true" />
-            <LoadProgress {...(isAuthResolved ? { label: pendingRouteLabel || "Opening your workspace" } : workspaceProgress)} showTrack={false} />
-          </div>
+          {workspaceLoadFailed ? (
+            <div className="loginForm">
+              <h1>We couldn’t load your workspace</h1>
+              <p className="subtle">Check your connection or try again in a moment.</p>
+              <button type="button" className="primaryButton" onClick={retryWorkspace}>Retry</button>
+            </div>
+          ) : (
+            <div className="authLoadingBody">
+              <span className="authLoadingSpinner" aria-hidden="true" />
+              <LoadProgress {...(isAuthResolved ? { label: pendingRouteLabel || "Opening your workspace" } : workspaceProgress)} showTrack={false} />
+            </div>
+          )}
         </section>
       </main>
     );
   }
 
   function applyAppState(payload: AppStatePayload | AppMutationPayload) {
+    if (!isWorkspacePayload(payload)) throw new Error("The server returned an incomplete workspace. Please try again.");
     setAuthSettings(payload.authSettings ?? defaultAuthSettings);
 
     const nextReviewSettings = payload.reviewSettings ?? defaultReviewSettings;
@@ -2111,7 +2150,7 @@ export function PrismaReviewApp() {
       return;
     }
 
-    const invitedUser = users.find((user) => user.email.toLowerCase() === email);
+    const invitedUser = users.find((user) => user.email?.toLowerCase() === email);
     if (invitedUser && selectedProject.memberIds.includes(invitedUser.id)) {
       setTeamFeedback({ status: "warning", message: `${invitedUser.name} is already in this review.` });
       return;
@@ -2319,7 +2358,10 @@ export function PrismaReviewApp() {
       return;
     }
     updateNewProjectForm("memberIds", [...newProjectForm.memberIds, user.id]);
-    setQueuedNewProjectInvites((previous) => previous.filter((invite) => normalizeEmail(invite.email) !== normalizeEmail(user.email)));
+    if (user.email) {
+      const email = normalizeEmail(user.email);
+      setQueuedNewProjectInvites((previous) => previous.filter((invite) => normalizeEmail(invite.email) !== email));
+    }
     setNewProjectTeamMessage("");
   }
 
@@ -2342,7 +2384,7 @@ export function PrismaReviewApp() {
       return;
     }
 
-    const existingUser = users.find((candidate) => candidate.email.toLowerCase() === email);
+    const existingUser = users.find((candidate) => candidate.email?.toLowerCase() === email);
     if (existingUser) {
       addExistingMemberToNewProject(existingUser.id);
       return;
@@ -4062,7 +4104,7 @@ export function PrismaReviewApp() {
         websiteVisitCount={websiteVisitCount}
         websiteVisitCountLoading={websiteVisitCountLoading}
         projects={projects}
-        users={users}
+        users={accountProfiles}
         formatProjectPhase={formatProjectPhase}
         projectPhaseBadgeTone={projectPhaseBadgeTone}
         formatEuDate={formatEuDate}
@@ -4075,7 +4117,7 @@ export function PrismaReviewApp() {
   function renderRegisteredUsers() {
     return (
       <RegisteredUsersSection
-        users={users}
+        users={accountProfiles}
         currentUser={currentUser}
         adminDirectoryMessage={adminDirectoryMessage}
         createUserMessage={adminCreateUserMessage}
@@ -4471,7 +4513,7 @@ function getWorkflowStepState(key: ViewKey, stage: ReviewProject["stage"]) {
 
 function getProjectUserStats(
   project: ReviewProject,
-  users: AppUser[],
+  users: WorkspaceUser[],
   imports: ImportBatch[],
   decisions: Decision[],
   reports: Report[],

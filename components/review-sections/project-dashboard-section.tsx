@@ -1,13 +1,13 @@
 import { ViewLink } from "@/components/navigation-link";
 import { Activity, AlertTriangle, ChevronRight, History, Settings, Users } from "lucide-react";
-import type { Decision, PrismaCounts, ProjectWorkflowConflict, Report, ReviewProject, Study, WorkflowEvent, AppUser, ViewKey } from "@/lib/prismaData";
+import type { Decision, PrismaCounts, ProjectWorkflowConflict, Report, ReviewProject, Study, WorkflowEvent, WorkspaceUser, ViewKey } from "@/lib/prismaData";
 import type { ProjectAttentionItem } from "@/lib/projectAttention";
 import { EmptyState, SectionTitle, StatusRow } from "@/components/prisma-review-ui";
 import { getProjectPhaseProgress, getScreeningCompletion, isFullTextReportComplete } from "@/lib/workflowSelectors";
 import { ResolveConflictButton } from "./resolve-conflict-button";
 
 type ProjectUserStatRow = {
-  user: AppUser;
+  user: WorkspaceUser;
   importedRecords: number;
   duplicatePairsResolved: number;
   screened: number;

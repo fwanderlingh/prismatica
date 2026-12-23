@@ -10,7 +10,8 @@ import type {
   Report,
   ReviewProject,
   Study,
-  WorkflowEvent
+  WorkflowEvent,
+  WorkspaceUser
 } from "./prismaData";
 
 export type DecisionActionPayload = {
@@ -26,7 +27,7 @@ export type AppStatePayload = {
   currentUser: AppUser;
   authSettings: AppAuthSettings;
   reviewSettings: AppReviewSettings;
-  users: AppUser[];
+  users: WorkspaceUser[];
   projects: ReviewProject[];
   imports: ImportBatch[];
   studies: Study[];

@@ -44,6 +44,8 @@ export type AppUser = {
   websiteWidth?: WebsiteWidth;
 };
 
+export type WorkspaceUser = AppUser | (Pick<AppUser, "id" | "name" | "initials" | "title" | "avatarColor"> & { email?: never });
+
 export type WebsiteTheme = "light" | "dark" | "system";
 export type WebsitePalette = "teal" | "coffee";
 export type WebsiteWidth = "full" | "limited";

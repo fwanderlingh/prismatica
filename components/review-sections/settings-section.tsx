@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, FileText, Lock, Plus, Settings, UserRoundCheck, Users, X } from "lucide-react";
-import { type AppUser, type ReviewProject, roleRows } from "@/lib/prismaData";
+import { type AppUser, type ReviewProject, type WorkspaceUser, roleRows } from "@/lib/prismaData";
 import type { FeedbackMessage } from "@/lib/feedback";
 import { Badge, FeedbackNotice, SectionTitle, StatusRow } from "@/components/prisma-review-ui";
 
@@ -33,7 +33,7 @@ type FormSubmitEvent = {
 type SettingsSectionProps = {
   selectedProject: ReviewProject;
   currentUser: AppUser;
-  users: AppUser[];
+  users: WorkspaceUser[];
   projectSettingsForm: ProjectSettingsFormShape;
   projectSettingsMessage: string;
   updateProjectSettings: (event: FormSubmitEvent) => void;
@@ -52,7 +52,7 @@ type SettingsSectionProps = {
   onSettingsRequireSequentialPhasesChange: (value: boolean) => void;
   teamUserSearch: string;
   setTeamUserSearch: (value: string) => void;
-  teamUserSearchResults: AppUser[];
+  teamUserSearchResults: WorkspaceUser[];
   addExistingUserToProject: (userId: string) => void;
   inviteForm: InviteFormShape;
   onInviteNameChange: (value: string) => void;
@@ -145,7 +145,7 @@ export function SettingsSection({
 
   const projectMembers = selectedProject.memberIds
     .map((memberId) => users.find((user) => user.id === memberId))
-    .filter((user): user is AppUser => Boolean(user));
+    .filter((user): user is WorkspaceUser => Boolean(user));
   const canManageProject = selectedProject.ownerIds.includes(currentUser.id) || selectedProject.ownerId === currentUser.id;
   const canSubmitDelete = canManageProject && deleteConfirmationInput.trim() === DELETE_CONFIRMATION_TEXT;
   const settingsMessageIsSuccess = projectSettingsMessage === "Project settings saved.";
@@ -418,7 +418,7 @@ export function SettingsSection({
                 </span>
                 <div>
                   <strong>{member.name}</strong>
-                  <span>{member.title} · {member.email}</span>
+                  <span>{member.title}{member.email && ` · ${member.email}`}</span>
                 </div>
                 <Badge label={isProjectOwner ? "owner" : "reviewer"} tone={isProjectOwner ? "info" : "neutral"} />
                 <div className="teamMemberActions">
@@ -467,12 +467,12 @@ export function SettingsSection({
           <div className="addMemberSearch">
             <div className="addMemberBox addMemberBoxSearch">
               <label>
-                <span>Search users</span>
+                <span>{currentUser.isAdmin ? "Search users" : "Search teammates from your reviews"}</span>
                 <input
                   value={teamUserSearch}
                   disabled={!canManageProject || Boolean(teamAddPendingUserId) || isInvitingProjectUser}
                   onChange={(event) => setTeamUserSearch(event.target.value)}
-                  placeholder="Name or email"
+                  placeholder={currentUser.isAdmin ? "Name or email" : "Teammate’s name"}
                 />
               </label>
             </div>
@@ -490,7 +490,7 @@ export function SettingsSection({
                       </span>
                       <div>
                         <strong>{user.name}</strong>
-                        <span>{user.email}</span>
+                        {user.email && <span>{user.email}</span>}
                       </div>
                       <span>{user.title}</span>
                       <button
@@ -563,7 +563,7 @@ export function SettingsSection({
                     <td>
                       <strong>{selectedProject.ownerIds.includes(member.id) ? "Owner" : "Reviewer"}</strong>
                     </td>
-                    <td>{member.name} · {member.email}</td>
+                    <td>{member.name}{member.email && ` · ${member.email}`}</td>
                   </tr>
                 );
               })}

@@ -34,6 +34,7 @@ import {
   type ReviewProject,
   type Study,
   type WorkflowEvent,
+  type WorkspaceUser,
   type WebsitePalette,
   reviewProjects
 } from "./prismaData";
@@ -391,11 +392,12 @@ function readWorkspaceState(userId: string): PersistedState {
   const result = JSON.parse(runPostgresStateIo("read-workspace-state", { userId, excludedUserIds: [...demoUserIds] })) as {
     ready: boolean;
     state: StorageSnapshot | null;
+    formerContributorIds?: string[];
   };
   if (!result.ready) return readState();
   if (!result.state) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
   if (hasUnmaterializedLegacyImports(result.state)) return readState();
-  const state = normalizeStorageSnapshot(result.state);
+  const state = normalizeState(result.state, false, { formerContributorIds: result.formerContributorIds });
   readOnlyWorkspaceStates.add(state);
   return state;
 }
@@ -735,21 +737,20 @@ function migrateLegacyPaperComments(studies: Study[], decisions: Decision[], use
   });
 }
 
-function normalizeState(state: Partial<PersistedState>, rebuildDerivedState = true): PersistedState {
+function normalizeState(state: Partial<PersistedState>, rebuildDerivedState = true, scopedWorkspace?: { formerContributorIds?: string[] }): PersistedState {
   const now = new Date().toISOString();
   const authSettings = normalizeAuthSettings(state.authSettings);
   const reviewSettings = normalizeReviewSettings(state.reviewSettings);
   const persistedUsers = Array.isArray(state.users) ? state.users.filter((user) => !demoUserIds.has(user.id)) : [];
-  const users = ensureAdminUser(
-    persistedUsers.map((user) => ({
-      ...user,
-      isAdmin: Boolean(user.isAdmin),
-      websiteTheme: normalizeWebsiteTheme((user as { websiteTheme?: unknown }).websiteTheme),
-      websitePalette: normalizeWebsitePalette(user.websitePalette),
-      websiteWidth: normalizeWebsiteWidth(user.websiteWidth)
-    })) as StoredUser[],
-    now
-  );
+  const normalizedUsers = persistedUsers.map((user) => ({
+    ...user,
+    isAdmin: Boolean(user.isAdmin),
+    websiteTheme: normalizeWebsiteTheme(user.websiteTheme),
+    websitePalette: normalizeWebsitePalette(user.websitePalette),
+    websiteWidth: normalizeWebsiteWidth(user.websiteWidth)
+  }));
+  // A scoped read can legitimately omit every administrator.
+  const users = scopedWorkspace ? normalizedUsers : ensureAdminUser(normalizedUsers, now);
   const userIds = new Set(users.map((user) => user.id));
   const projects = Array.isArray(state.projects)
     ? state.projects
@@ -767,6 +768,10 @@ function normalizeState(state: Partial<PersistedState>, rebuildDerivedState = tr
         }))
     : [];
   const projectIds = new Set(projects.map((project) => project.id));
+  // Former reviewers' work remains valid, but they are no longer team members.
+  for (const id of scopedWorkspace?.formerContributorIds ?? []) {
+    if (!demoUserIds.has(id)) userIds.add(id);
+  }
   const imports = Array.isArray(state.imports)
     ? state.imports
         .filter((batch) => projectIds.has(batch.projectId))
@@ -1334,6 +1339,30 @@ function accessibleProjects(state: PersistedState, userId: string) {
   return state.projects.filter((project) => isProjectMember(project, userId));
 }
 
+function workspaceUserIds(state: PersistedState, viewer: StoredUser, projects = accessibleProjects(state, viewer.id)) {
+  if (viewer.isAdmin) return new Set(state.users.map((user) => user.id));
+  const ids = new Set([viewer.id]);
+  for (const project of projects) {
+    for (const id of getProjectOwnerIds(project)) ids.add(id);
+    for (const id of project.memberIds) ids.add(id);
+  }
+  return ids;
+}
+
+function workspaceUser(user: StoredUser, viewer: StoredUser): WorkspaceUser {
+  if (viewer.isAdmin || viewer.id === user.id) return publicUser(user);
+  const { id, name, initials, title, avatarColor } = user;
+  return { id, name, initials, title, avatarColor };
+}
+
+function checkTeamSelection(state: PersistedState, viewer: StoredUser, ids: string[]) {
+  const available = workspaceUserIds(state, viewer);
+  if (ids.some((id) => !available.has(id))) {
+    throw new ApiError("Choose reviewers from your team or invite them by email.", 400);
+  }
+  return uniqueIds(ids);
+}
+
 function getWorkflowReportsForProject(state: PersistedState, projectId: string) {
   const activeStudyIds = new Set(
     state.studies
@@ -1354,6 +1383,7 @@ function buildPayload(state: PersistedState, userId: string): AppStatePayload {
     stage: getSequentialStageForProject(state, project),
     conflicts: countProjectWorkflowConflicts(state, project)
   }));
+  const visibleUsers = workspaceUserIds(state, currentUser, projects);
   const projectIds = new Set(projects.map((project) => project.id));
   const studyIds = new Set(state.studies.filter((study) => study.projectId && projectIds.has(study.projectId)).map((study) => study.id));
   const reportIds = new Set(state.reports.filter((report) => projectIds.has(report.projectId)).map((report) => report.id));
@@ -1373,7 +1403,7 @@ function buildPayload(state: PersistedState, userId: string): AppStatePayload {
     currentUser: publicUser(currentUser),
     authSettings: state.authSettings,
     reviewSettings: state.reviewSettings,
-    users: state.users.filter((user) => currentUser.isAdmin || !user.isAdmin).map(publicUser),
+    users: state.users.filter((user) => visibleUsers.has(user.id)).map((user) => workspaceUser(user, currentUser)),
     projects,
     imports: state.imports.filter((batch) => projectIds.has(batch.projectId)),
     studies: state.studies
@@ -1837,7 +1867,7 @@ export function registerUser(input: {
 
   const now = new Date().toISOString();
   const newUser: StoredUser = {
-    id: createId(`user-${slugify(email)}`),
+    id: createId("user"),
     name,
     email,
     isAdmin: false,
@@ -2110,7 +2140,7 @@ export function adminCreateUserForUser(
 
   const now = new Date().toISOString();
   const newUser: StoredUser = {
-    id: createId(`user-${slugify(email)}`),
+    id: createId("user"),
     name,
     email,
     isAdmin: false,
@@ -2152,8 +2182,7 @@ export function createProjectForUser(userId: string, input: NewProjectInput): Ap
     throw new ApiError("A project title is required. Due dates must use dd-mm-yyyy when provided.");
   }
 
-  const knownUserIds = new Set(state.users.map((user) => user.id));
-  const memberIds = uniqueIds([userId, ...(input.memberIds ?? [])]).filter((id) => knownUserIds.has(id));
+  const memberIds = checkTeamSelection(state, currentUser, [userId, ...(input.memberIds ?? [])]);
   const today = toEuToday();
   const project: ReviewProject = {
     id: createId(slugify(title) || "project"),
@@ -2259,8 +2288,7 @@ export function updateProjectMembersForUser(
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
   }
 
-  const knownUserIds = new Set(state.users.map((user) => user.id));
-  const nextMemberIds = uniqueIds([...memberIds, ...ownerIds]).filter((id) => knownUserIds.has(id));
+  const nextMemberIds = checkTeamSelection(state, currentUser, [...memberIds, ...ownerIds]);
   const requestedOwnerIds = uniqueIds(ownerIds).filter((id) => nextMemberIds.includes(id));
   if (!requestedOwnerIds.includes(userId)) {
     throw new ApiError("At least one current owner must remain an owner.", 400);
@@ -2311,7 +2339,7 @@ export function inviteUserToProjectForUser(
     const passwordCharacters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     temporaryPassword = Array.from({ length: 8 }, () => passwordCharacters[crypto.randomInt(passwordCharacters.length)]).join("");
     invitedUser = {
-      id: createId(`user-${slugify(email)}`),
+      id: createId("user"),
       name,
       email,
       isAdmin: false,
@@ -2347,6 +2375,7 @@ export function inviteUserToProjectForUser(
   writeState(state);
   return {
     ...buildPayload(state, userId),
+    createdUserId: temporaryPassword ? invitedUser.id : undefined,
     temporaryPassword,
     message: temporaryPassword
       ? `${invitedUser.name} invited. Temporary password: ${temporaryPassword}`
@@ -2362,6 +2391,9 @@ export function removeProjectMemberForUser(userId: string, projectId: string, me
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
   }
 
+  if (!isProjectMember(project, memberId)) {
+    throw new ApiError("That reviewer is not a member of this project.", 404);
+  }
   const ownerIds = getProjectOwnerIds(project);
   if (ownerIds.includes(memberId) && ownerIds.length === 1) {
     throw new ApiError("The last project owner cannot be removed.");

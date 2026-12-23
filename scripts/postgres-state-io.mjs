@@ -557,16 +557,30 @@ async function readReports(client, projectIds) {
   });
 }
 
-async function readRelationalState(client, projectIds) {
+async function readRelationalState(client, projectIds, reviewerId) {
+  const projects = await readProjects(client, projectIds);
+  // Only ordinary workspaces supply a reviewer ID. Administrative workspaces
+  // keep their directory, and persistence reads need the complete state.
+  const reviewerIds = reviewerId === undefined ? null : new Set([reviewerId]);
+  if (reviewerIds) {
+    for (const project of projects) {
+      reviewerIds.add(project.ownerId);
+      for (const id of project.ownerIds) reviewerIds.add(id);
+      for (const id of project.memberIds) reviewerIds.add(id);
+    }
+  }
+  const personal = (column) => reviewerIds ? `CASE WHEN id = $1 THEN ${column} END AS ${column}` : column;
   const usersResult = await client.query(
     `
-      SELECT id, name, email, is_admin, initials, organization, title, timezone,
-             avatar_color, website_theme, website_palette, website_width,
+      SELECT id, name, is_admin, initials, title, avatar_color,
+             ${personal("email")}, ${personal("organization")}, ${personal("timezone")},
+             ${personal("website_theme")}, ${personal("website_palette")}, ${personal("website_width")},
              ${projectIds ? "'redacted'::text AS password_hash, 'redacted'::text AS password_salt" : "password_hash, password_salt"},
              created_at, updated_at, ${projectIds ? "'{}'::jsonb AS email_auth" : "email_auth"}
       FROM app_users
+      ${reviewerIds ? "WHERE id = ANY($2::text[])" : ""}
       ORDER BY created_at ASC, id ASC
-    `
+    `, reviewerIds ? [reviewerId, [...reviewerIds]] : []
   );
   const authSettingsResult = await client.query(
     `
@@ -588,7 +602,6 @@ async function readRelationalState(client, projectIds) {
     `
   );
 
-  const projects = await readProjects(client, projectIds);
   const imports = await readRows(client, "import_batches", projectIds);
   const studies = await readStudies(client, projectIds);
   const reports = await readReports(client, projectIds);
@@ -646,16 +659,18 @@ async function readRelationalState(client, projectIds) {
     users: usersResult.rows.map((row) => ({
       id: row.id,
       name: row.name,
-      email: row.email,
       isAdmin: row.is_admin,
       initials: row.initials,
-      organization: row.organization,
       title: row.title,
-      timezone: row.timezone,
       avatarColor: row.avatar_color,
-      websiteTheme: row.website_theme,
-      websitePalette: row.website_palette === "coffee" ? "coffee" : "teal",
-      websiteWidth: row.website_width === "limited" ? "limited" : "full",
+      ...(!reviewerIds || row.id === reviewerId ? {
+        email: row.email,
+        organization: row.organization,
+        timezone: row.timezone,
+        websiteTheme: row.website_theme,
+        websitePalette: row.website_palette === "coffee" ? "coffee" : "teal",
+        websiteWidth: row.website_width === "limited" ? "limited" : "full"
+      } : {}),
       emailAuth: row.email_auth ?? {},
       passwordHash: row.password_hash,
       passwordSalt: row.password_salt,
@@ -699,6 +714,23 @@ async function readAuthAccount(client, action, identifier, excludedUserIds) {
   return result.rows[0];
 }
 
+async function readFormerContributorIds(client, state) {
+  // Validate historical votes and extractions without loading former members' profiles.
+  const visible = new Set(state.users.map(user => user.id));
+  const contributors = new Set();
+  for (const rows of [state.decisions, state.extractionResponses, state.screeningCheckouts]) {
+    for (const { userId } of rows) {
+      if (userId && !visible.has(userId)) contributors.add(userId);
+    }
+  }
+  for (const { finalizedByUserId } of state.extractionConsensus) {
+    if (finalizedByUserId && finalizedByUserId !== "system" && !visible.has(finalizedByUserId)) contributors.add(finalizedByUserId);
+  }
+  if (!contributors.size) return [];
+  const result = await client.query("SELECT id FROM app_users WHERE id = ANY($1::text[])", [[...contributors]]);
+  return result.rows.map(row => row.id);
+}
+
 async function readWorkspaceState(client, userId, excludedUserIds) {
   await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
@@ -713,9 +745,10 @@ async function readWorkspaceState(client, userId, excludedUserIds) {
          OR member_ids @> jsonb_build_array($1::text)
       ORDER BY position ASC
     `, [userId, auth.account.isAdmin]);
-    const state = await readRelationalState(client, projects.rows.map((row) => row.id));
+    const state = await readRelationalState(client, projects.rows.map((row) => row.id), auth.account.isAdmin ? undefined : userId);
+    const formerContributorIds = state && !auth.account.isAdmin ? await readFormerContributorIds(client, state) : [];
     await client.query("COMMIT");
-    return { ready: true, state };
+    return { ready: true, state, formerContributorIds };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;

@@ -1,7 +1,7 @@
 import { ViewLink } from "@/components/navigation-link";
 import { useId } from "react";
 import { AlertTriangle, ArrowLeft, FileText, Lock, Mail, Plus, UserPlus, Users, X } from "lucide-react";
-import type { AppUser } from "@/lib/prismaData";
+import type { AppUser, WorkspaceUser } from "@/lib/prismaData";
 import { SectionTitle } from "@/components/prisma-review-ui";
 import type { NewProjectForm } from "@/components/use-new-project-state";
 
@@ -17,7 +17,7 @@ export type NewProjectInviteDraft = {
 
 type NewProjectSectionProps = {
   currentUser: AppUser;
-  users: AppUser[];
+  users: WorkspaceUser[];
   newProjectForm: NewProjectForm;
   canCreate: boolean;
   isCreatingProject: boolean;
@@ -39,7 +39,7 @@ type NewProjectSectionProps = {
   teamMessage: string;
   memberSearch: string;
   onMemberSearchChange: (value: string) => void;
-  memberSearchResults: AppUser[];
+  memberSearchResults: WorkspaceUser[];
   onAddMember: (userId: string) => void;
   onRemoveMember: (userId: string) => void;
   inviteDraft: NewProjectInviteDraft;
@@ -91,7 +91,7 @@ export function NewProjectSection({
   const projectFormId = useId();
   const selectedMembers = newProjectForm.memberIds
     .map((memberId) => users.find((user) => user.id === memberId))
-    .filter((user): user is AppUser => Boolean(user));
+    .filter((user): user is WorkspaceUser => Boolean(user));
 
   return (
     <div className="viewStack">
@@ -191,7 +191,7 @@ export function NewProjectSection({
             <div className="addMemberSearch">
               <div className="addMemberBox addMemberBoxSearch">
                 <label>
-                  <span>Search Reviewers</span>
+                  <span>{currentUser.isAdmin ? "Search Reviewers" : "Find a teammate or invite by email"}</span>
                   <input
                     value={memberSearch}
                     onChange={(event) => onMemberSearchChange(event.target.value)}
@@ -210,7 +210,7 @@ export function NewProjectSection({
                         </span>
                         <div>
                           <strong>{user.name}</strong>
-                          <span>{user.email}</span>
+                          {user.email && <span>{user.email}</span>}
                         </div>
                         <span>{user.title}</span>
                         <button className="ghostButton" type="button" onClick={() => onAddMember(user.id)} disabled={user.id === currentUser.id}>
@@ -261,7 +261,7 @@ export function NewProjectSection({
                   </span>
                   <div>
                     <strong>{user.name}</strong>
-                    <span>{user.email}</span>
+                    {user.email && <span>{user.email}</span>}
                   </div>
                   <span>{user.id === currentUser.id ? "Project owner" : user.title}</span>
                   <button className="ghostButton" type="button" onClick={() => onRemoveMember(user.id)} disabled={user.id === currentUser.id}>

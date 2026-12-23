@@ -238,6 +238,17 @@ No demo reviewer accounts are pre-created.
 - Register the first reviewer from the sign-in page.
 - Create projects and invite members from project settings.
 
+Reviewers can search by name among people who share a review with them.
+To add someone else, enter their email address in the invitation form. An
+existing account keeps its credentials. Reviewers receive their own profile
+and only the names, titles, avatars, and IDs of current teammates. Former
+members' votes and extraction work remain part of the review. New account
+IDs are random. Existing IDs are unchanged and may contain email-derived text.
+
+If the workspace fails to load, **Retry** reopens the same URL. Expired
+sessions return to sign-in. Run `npm run check:workspace` with PostgreSQL
+tools installed to test account visibility and recovery from loading failures.
+
 A separate administrator account is seeded on startup by default:
 
 - Email: `admin@prismatica.local`

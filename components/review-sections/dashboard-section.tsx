@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ViewLink } from "@/components/navigation-link";
 import { BookOpen, Building2, CalendarClock, ChevronRight, ClipboardCheck, FileSearch, FolderPlus, GitMerge, Import as ImportIcon, LayoutGrid, List, User } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { AppUser, ReviewProject, ViewKey } from "@/lib/prismaData";
+import type { AppUser, ReviewProject, ViewKey, WorkspaceUser } from "@/lib/prismaData";
 import { Badge, EmptyState } from "@/components/prisma-review-ui";
 
 const REVIEW_LAYOUT_COOKIE = "prismatica_review_layout";
@@ -10,7 +10,7 @@ const REVIEW_LAYOUT_COOKIE = "prismatica_review_layout";
 type DashboardSectionProps = {
   currentUser: AppUser;
   userProjects: ReviewProject[];
-  users: AppUser[];
+  users: WorkspaceUser[];
   dashboardMessage: string;
   getProjectPhaseProgress: (project: ReviewProject) => ProjectPhaseProgress;
   formatProjectPhase: (stage: ReviewProject["stage"]) => string;
