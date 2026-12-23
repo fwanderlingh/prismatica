@@ -19,7 +19,6 @@ let remotePdf;
 let originalFetchPublicPdf;
 let databaseBin;
 let databaseStarted = false;
-let databaseClient;
 
 try {
   const out = path.join(temp, 'out');
@@ -363,10 +362,7 @@ try {
     originalExec(path.join(databaseBin, 'pg_ctl'), ['-D', path.join(temp, 'db'), '-l', path.join(temp, 'postgres.log'), '-o', `-k ${temp} -c listen_addresses=''`, '-w', 'start'], { stdio: 'pipe' });
     databaseStarted = true;
     process.env.DATABASE_URL = `postgresql://import-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
-    const { Client } = require('pg');
-    databaseClient = new Client({ connectionString: process.env.DATABASE_URL });
-    await databaseClient.connect();
-    await databaseClient.query(fs.readFileSync(path.join(root, 'db/users_preferences.sql'), 'utf8'));
+    originalExec(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
     const invokeBridge = (action, state) => JSON.parse(originalExec(process.execPath, [path.join(root, 'scripts/postgres-state-io.mjs'), action], {
       cwd: root, env: process.env, input: state === undefined ? undefined : JSON.stringify(state), encoding: 'utf8'
     }).trim() || 'null');
@@ -463,7 +459,6 @@ try {
   Module._resolveFilename = originalResolve;
   childProcess.execFileSync = originalExec;
   if (remotePdf) remotePdf.fetchPublicPdf = originalFetchPublicPdf;
-  if (databaseClient) await databaseClient.end();
   if (databaseStarted) originalExec(path.join(databaseBin, 'pg_ctl'), ['-D', path.join(temp, 'db'), '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);

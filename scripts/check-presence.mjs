@@ -21,6 +21,9 @@ try {
   execFileSync(path.join(bin, 'pg_ctl'), ['-D', database, '-l', path.join(temp, 'postgres.log'), '-o', `-k ${temp} -c listen_addresses=''`, '-w', 'start'], { stdio: 'pipe' });
   started = true;
   process.env.DATABASE_URL = `postgresql://presence-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], {
+    cwd: root, env: { ...process.env, PRISMATICA_STORAGE_MODE: 'file', PRISMATICA_USERS_SYNC_POSTGRES: 'false' }
+  });
   pool = new Pool({ connectionString: process.env.DATABASE_URL });
   await pool.query('CREATE TABLE app_users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, is_admin BOOLEAN NOT NULL)');
   await pool.query("INSERT INTO app_users VALUES ('admin', 'Admin', 'admin@example.test', TRUE), ('reviewer', 'Reviewer', 'reviewer@example.test', FALSE), ('other', 'Other', 'other@example.test', FALSE)");

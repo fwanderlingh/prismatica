@@ -167,6 +167,7 @@ try {
   started = true;
   process.env.DATABASE_URL = `postgresql://workspace-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
   process.env.PRISMATICA_STORAGE_MODE = 'postgres';
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
   const bridge = (action, data) => JSON.parse(execFileSync(process.execPath, [path.join(root, 'scripts/postgres-state-io.mjs'), action], {
     cwd: root, encoding: 'utf8', input: JSON.stringify(data)
   }));

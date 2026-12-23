@@ -227,6 +227,8 @@ npm run build        # Production build
 npm run start        # Production server (defaults)
 npm run start:prod   # Production server bound to 127.0.0.1:3000
 npm run check        # TypeScript and API authentication checks
+npm run db:init      # Apply pending PostgreSQL migrations using the exported server settings
+npm run check:schema # Check startup migrations and request handling on a temporary database
 npm run check:navigation # Navigation, keyboard, and responsive layout checks
 npm run check:screening-progress # Minimum-vote screening completion checks
 ```
@@ -459,6 +461,37 @@ To make PostgreSQL the primary store for review workflow state (projects, studie
 export PRISMATICA_STORAGE_MODE="postgres"
 export DATABASE_URL="postgresql://user:password@127.0.0.1:5432/prismatica"
 ```
+
+#### Schema initialization
+
+Next.js applies pending PostgreSQL migrations at startup, before serving
+requests or resuming PDF cleanup. Deploy the `db/` directory with the app.
+The production build runs without a database. For a separate deployment step
+or before running standalone storage scripts, export the same settings shown
+above and run `npm run db:init` from the application directory.
+
+The first rollout to an existing database applies the compatibility SQL once.
+It can briefly require exclusive table locks, so schedule it during a quiet
+period. Use a database role that can create tables and alter existing ones.
+If you migrate with a separate role, grant the app its usual data permissions
+and read access to `prismatica_schema_migrations`.
+
+Concurrent starts serialize migrations with a PostgreSQL advisory lock. The
+schema and its migration records commit together. A failure rolls back the
+transaction and stops startup. Subsequent starts skip recorded SQL files.
+Add future changes as new files in `db/` and register them in
+`lib/postgresSchema.mjs` in execution order.
+
+JSON storage without `DATABASE_URL` skips PostgreSQL setup. With a database
+URL it initializes visit counting and presence. Enabling
+`PRISMATICA_USERS_SYNC_POSTGRES=true` also initializes the user and settings
+tables. PostgreSQL primary mode includes the full workspace schema.
+
+Run `npm run check:schema` with PostgreSQL tools installed to test fresh
+databases, upgrades, concurrent startup, and requests with schema changes
+blocked.
+
+#### Workspace storage
 
 Behavior:
 

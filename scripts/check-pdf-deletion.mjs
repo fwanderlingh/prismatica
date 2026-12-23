@@ -48,6 +48,7 @@ try {
     PRISMATICA_S3_ENDPOINT: 'http://unused.invalid', PRISMATICA_S3_BUCKET: 'test',
     PRISMATICA_S3_ACCESS_KEY: 'test', PRISMATICA_S3_SECRET_KEY: 'test'
   });
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
   client = new Client({ connectionString: process.env.DATABASE_URL, statement_timeout: 5000 });
   await client.connect();
 

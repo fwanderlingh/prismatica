@@ -290,6 +290,7 @@ try {
   await pool.query('CREATE DATABASE auth_bootstrap');
   process.env.DATABASE_URL = `postgresql://email-test@localhost/auth_bootstrap?host=${encodeURIComponent(temp)}`;
   process.env.PRISMATICA_STORAGE_MODE = 'postgres';
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
   assert.equal(store.loginUser('admin@example.test', 'isolated-admin-password').currentUser.id, 'admin-root', 'an empty database bootstraps from the existing state file');
   assert.equal(store.getUserSessionState('admin-root').isAdmin, true);
   process.env.DATABASE_URL = `postgresql://email-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
@@ -300,9 +301,11 @@ try {
   assert.equal(stored.sessionVersion, rawState().users.find(user => user.id === fileUserId).emailAuth.sessionVersion);
   assert.equal((await pool.query('SELECT transactional_email_enabled FROM auth_settings')).rows[0].transactional_email_enabled, true);
   process.env.PRISMATICA_USERS_SYNC_POSTGRES = 'true';
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
   await sync.syncAuthSettingsToPostgres();
   await sync.syncUserByIdToPostgres(fileUserId);
   process.env.PRISMATICA_STORAGE_MODE = 'postgres';
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
   assert.equal(store.getPublicAuthConfig().authSettings.transactionalEmailEnabled, true);
   const operations = [];
   childProcess.execFileSync = (command, args, options) => {

@@ -94,12 +94,6 @@ function clampPdfUploadMaxSizeMb(value: unknown, fallback: number) {
   return Math.max(1, Math.min(500, Math.round(numericValue)));
 }
 
-async function ensureSchema(client: Pool) {
-  const sqlFile = path.join(/*turbopackIgnore: true*/ process.cwd(), "db", "users_preferences.sql");
-  const sql = fs.readFileSync(/*turbopackIgnore: true*/ sqlFile, "utf8");
-  await client.query(sql);
-}
-
 async function upsertUser(client: Pool, user: StoredUserRecord) {
   await client.query(
     `
@@ -215,7 +209,6 @@ export async function syncUserByIdToPostgres(userId: string) {
   }
 
   const client = getPool();
-  await ensureSchema(client);
   await upsertUser(client, user);
 }
 
@@ -228,7 +221,6 @@ export async function syncAuthSettingsToPostgres() {
   const registrationEnabled = state.authSettings?.registrationEnabled ?? true;
 
   const client = getPool();
-  await ensureSchema(client);
   await upsertAuthSettings(client, registrationEnabled, state.authSettings?.transactionalEmailEnabled ?? false);
 }
 
@@ -248,7 +240,6 @@ export async function syncReviewSettingsToPostgres() {
   );
 
   const client = getPool();
-  await ensureSchema(client);
   await upsertReviewSettings(
     client,
     screeningCheckoutWindowMinutes,
@@ -264,6 +255,5 @@ export async function deleteUserByIdFromPostgres(userId: string) {
   }
 
   const client = getPool();
-  await ensureSchema(client);
   await client.query("DELETE FROM app_users WHERE id = $1", [userId]);
 }

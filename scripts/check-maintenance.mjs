@@ -201,12 +201,12 @@ try {
   databaseStarted = true;
   process.env.DATABASE_URL = `postgresql://maintenance-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
   process.env.PRISMATICA_STORAGE_MODE = 'postgres';
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
   assert.deepEqual(await maintenance.getMaintenanceSettings(), { enabled: false, endsAt: null });
   await maintenance.updateMaintenanceSettingsForAdmin('admin-root', { enabled: true, endsAt: future });
   assert.deepEqual(await maintenance.getMaintenanceSettings(), { enabled: true, endsAt: future });
   await globalThis.__prismaticaMaintenancePool.end();
   delete globalThis.__prismaticaMaintenancePool;
-  delete globalThis.__prismaticaMaintenanceSchema;
   assert.deepEqual(await maintenance.getMaintenanceSettings(), { enabled: true, endsAt: future }, 'a new connection sees persisted maintenance');
   await maintenance.updateMaintenanceSettingsForAdmin('admin-root', { enabled: false });
   assert.deepEqual(await maintenance.getMaintenanceSettings(), { enabled: false, endsAt: future });
@@ -214,7 +214,6 @@ try {
 } finally {
   await globalThis.__prismaticaMaintenancePool?.end();
   delete globalThis.__prismaticaMaintenancePool;
-  delete globalThis.__prismaticaMaintenanceSchema;
   if (databaseStarted) execFileSync(path.join(bin, 'pg_ctl'), ['-D', database, '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
   Module._resolveFilename = originalResolve;
   Module._load = originalLoad;

@@ -81,11 +81,11 @@ try {
     const columns = query.sql.match(/INSERT INTO app_users\s*\(([\s\S]*?)\)\s*VALUES/)[1].split(",").map(value => value.trim());
     return Object.fromEntries(columns.map((name, index) => [name, query.params[index]]));
   }
-  const pg = scriptFunctions("scripts/postgres-state-io.mjs", ["ensureSchema", "writeUsers", "readRelationalState"]);
-  await pg.ensureSchema(client);
-  assert.match(queries[0].sql, /ADD COLUMN IF NOT EXISTS website_palette TEXT NOT NULL DEFAULT 'teal' CHECK \(website_palette IN \('teal', 'coffee'\)\)/, "existing PostgreSQL installations get an idempotent Teal-default migration");
-  assert.doesNotMatch(queries[0].sql, /DROP CONSTRAINT.*website_palette/i, "schema setup does not replace the palette constraint on every run");
-  assert.doesNotMatch(queries[0].sql, /ADD CONSTRAINT.*website_palette/i, "schema setup does not add a duplicate palette constraint");
+  const pg = scriptFunctions("scripts/postgres-state-io.mjs", ["writeUsers", "readRelationalState"]);
+  const userSchema = fs.readFileSync(path.join(root, "db/users_preferences.sql"), "utf8");
+  assert.match(userSchema, /ADD COLUMN IF NOT EXISTS website_palette TEXT NOT NULL DEFAULT 'teal' CHECK \(website_palette IN \('teal', 'coffee'\)\)/, "existing PostgreSQL installations get an idempotent Teal-default migration");
+  assert.doesNotMatch(userSchema, /DROP CONSTRAINT.*website_palette/i, "schema setup does not replace the palette constraint on every run");
+  assert.doesNotMatch(userSchema, /ADD CONSTRAINT.*website_palette/i, "schema setup does not add a duplicate palette constraint");
   for (const palette of ["coffee", "teal", undefined]) {
     queries.length = 0;
     await pg.writeUsers(client, { users: [{ ...legacyUser, websitePalette: palette }] });

@@ -47,6 +47,11 @@ try {
   });
   client = new Client({ connectionString: process.env.DATABASE_URL, statement_timeout: 5000 });
   await client.connect();
+  // Upgrade a legacy users-only installation before any account request.
+  await client.query(fs.readFileSync(path.join(root, 'db/users_preferences.sql'), 'utf8'));
+  await client.query('ALTER TABLE app_users DROP COLUMN website_palette');
+  execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
+  await client.query('SELECT website_palette FROM app_users LIMIT 0');
 
   const seeds = require(path.join(out, 'lib/prismaData.js'));
   const password = 'original-test-password';
@@ -71,8 +76,6 @@ try {
   execFileSync(process.execPath, [script, 'write'], { input: JSON.stringify(fixture) });
   const store = require(path.join(out, 'lib/serverStore.js'));
   const originalSession = { version: 'original', isAdmin: false };
-  // The first authenticated request to an older installation can still migrate it.
-  await client.query('ALTER TABLE app_users DROP COLUMN website_palette');
   assert.deepEqual(store.getUserSessionState(reviewer.id), originalSession);
   const readUser = async (id = reviewer.id) => (await client.query(
     'SELECT xmin::text AS revision, * FROM app_users WHERE id = $1', [id]

@@ -87,268 +87,6 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function ensureSchema(client) {
-  await client.query(`
-    CREATE TABLE IF NOT EXISTS auth_settings (
-      id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-      registration_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS review_settings (
-      id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-      screening_checkout_window_minutes INTEGER NOT NULL DEFAULT 60,
-      extraction_checkout_window_minutes INTEGER NOT NULL DEFAULT 120,
-      pdf_upload_max_size_mb INTEGER NOT NULL DEFAULT 50,
-      audit_history_limit INTEGER NOT NULL DEFAULT 100,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS app_users (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      is_admin BOOLEAN NOT NULL DEFAULT FALSE,
-      initials TEXT NOT NULL,
-      organization TEXT NOT NULL,
-      title TEXT NOT NULL,
-      timezone TEXT NOT NULL,
-      avatar_color TEXT NOT NULL,
-      website_theme TEXT NOT NULL CHECK (website_theme IN ('light', 'dark', 'system')),
-      password_hash TEXT NOT NULL,
-      password_salt TEXT NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_projects (
-      id TEXT PRIMARY KEY,
-      position INTEGER NOT NULL,
-      title TEXT NOT NULL,
-      organization TEXT NOT NULL,
-      protocol_id TEXT NOT NULL,
-      blind_mode BOOLEAN NOT NULL,
-      abstract_required_votes INTEGER NOT NULL,
-      full_text_required_votes INTEGER NOT NULL,
-      extraction_required_votes INTEGER NOT NULL,
-      maybe_policy TEXT NOT NULL,
-      require_sequential_phases BOOLEAN NOT NULL,
-      reviewers INTEGER NOT NULL,
-      last_event TEXT NOT NULL,
-      description TEXT NOT NULL,
-      search_strategies TEXT NOT NULL,
-      status TEXT NOT NULL,
-      stage TEXT NOT NULL,
-      owner_id TEXT NOT NULL,
-      owner_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
-      member_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
-      created_at_text TEXT NOT NULL,
-      updated_at_text TEXT NOT NULL,
-      due_date TEXT NOT NULL,
-      records_total INTEGER NOT NULL,
-      records_screened INTEGER NOT NULL,
-      conflicts INTEGER NOT NULL,
-      studies_included INTEGER NOT NULL,
-      payload JSONB
-    );
-
-    CREATE TABLE IF NOT EXISTS import_batches (
-      id TEXT PRIMARY KEY,
-      project_id TEXT,
-      position INTEGER NOT NULL,
-      payload JSONB NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_studies (
-      id TEXT PRIMARY KEY,
-      project_id TEXT,
-      import_batch_id TEXT,
-      position INTEGER NOT NULL,
-      import_item_id INTEGER,
-      title TEXT NOT NULL,
-      abstract TEXT NOT NULL,
-      authors JSONB NOT NULL DEFAULT '[]'::jsonb,
-      journal TEXT NOT NULL,
-      year INTEGER NOT NULL,
-      doi TEXT NOT NULL,
-      source TEXT NOT NULL,
-      stage TEXT NOT NULL,
-      keywords JSONB NOT NULL DEFAULT '[]'::jsonb,
-      raw_citation TEXT,
-      parser_warnings JSONB,
-      payload JSONB
-    );
-
-    CREATE TABLE IF NOT EXISTS review_reports (
-      id TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL,
-      study_id TEXT NOT NULL,
-      position INTEGER NOT NULL,
-      title TEXT NOT NULL,
-      citation TEXT NOT NULL,
-      retrieval_status TEXT NOT NULL,
-      pdf_name TEXT,
-      file_name TEXT,
-      mime_type TEXT,
-      size INTEGER,
-      checksum TEXT,
-      storage_path TEXT,
-      uploaded_by_user_id TEXT,
-      uploaded_by_user_name TEXT,
-      full_text_status TEXT,
-      full_text_status_label TEXT,
-      full_text_vote_count INTEGER,
-      full_text_required_votes INTEGER,
-      is_pdf_validated BOOLEAN NOT NULL,
-      validation_notes JSONB NOT NULL DEFAULT '[]'::jsonb,
-      notes INTEGER NOT NULL,
-      payload JSONB
-    );
-
-    CREATE TABLE IF NOT EXISTS review_extraction_templates (
-      id TEXT PRIMARY KEY,
-      project_id TEXT,
-      position INTEGER NOT NULL,
-      payload JSONB NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_extraction_responses (
-      id TEXT PRIMARY KEY,
-      project_id TEXT,
-      study_id TEXT,
-      report_id TEXT,
-      template_id TEXT,
-      user_id TEXT,
-      position INTEGER NOT NULL,
-      payload JSONB NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_extraction_consensus (
-      id TEXT PRIMARY KEY,
-      project_id TEXT,
-      study_id TEXT,
-      report_id TEXT,
-      template_id TEXT,
-      position INTEGER NOT NULL,
-      payload JSONB NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_decisions (
-      id TEXT PRIMARY KEY,
-      project_id TEXT,
-      study_id TEXT,
-      report_id TEXT,
-      user_id TEXT,
-      position INTEGER NOT NULL,
-      payload JSONB NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_screening_checkouts (
-      project_id TEXT PRIMARY KEY,
-      payload JSONB NOT NULL
-    );
-
-    -- Independent of the workspace snapshot. Full saves must leave queued
-    -- cleanup intact, even when the report or its project has been removed.
-    CREATE TABLE IF NOT EXISTS pdf_deletion_queue (
-      id TEXT PRIMARY KEY,
-      target TEXT NOT NULL,
-      job JSONB NOT NULL,
-      last_attempt TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    CREATE TABLE IF NOT EXISTS workflow_events (
-      id TEXT PRIMARY KEY,
-      entity TEXT,
-      position INTEGER NOT NULL,
-      payload JSONB NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS review_dedup_candidates (
-      id TEXT PRIMARY KEY,
-      record_a_id TEXT,
-      record_b_id TEXT,
-      position INTEGER NOT NULL,
-      payload JSONB NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS app_state_store (
-      id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-      state_json JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS title TEXT;
-    ALTER TABLE review_settings ADD COLUMN IF NOT EXISTS audit_history_limit INTEGER NOT NULL DEFAULT 100;
-    ALTER TABLE review_settings ADD COLUMN IF NOT EXISTS pdf_upload_max_size_mb INTEGER NOT NULL DEFAULT 50;
-
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS organization TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS protocol_id TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS blind_mode BOOLEAN;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS abstract_required_votes INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS full_text_required_votes INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS extraction_required_votes INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS maybe_policy TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS require_sequential_phases BOOLEAN;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS reviewers INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS last_event TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS description TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS search_strategies TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS status TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS stage TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS owner_id TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS owner_ids JSONB;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS member_ids JSONB;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS created_at_text TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS updated_at_text TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS due_date TEXT;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS records_total INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS records_screened INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS conflicts INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS studies_included INTEGER;
-    ALTER TABLE review_projects ADD COLUMN IF NOT EXISTS payload JSONB;
-
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS import_item_id INTEGER;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS title TEXT;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS abstract TEXT;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS authors JSONB;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS journal TEXT;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS year INTEGER;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS doi TEXT;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS source TEXT;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS stage TEXT;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS keywords JSONB;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS raw_citation TEXT;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS parser_warnings JSONB;
-    ALTER TABLE review_studies ADD COLUMN IF NOT EXISTS payload JSONB;
-
-    ALTER TABLE auth_settings ADD COLUMN IF NOT EXISTS transactional_email_enabled BOOLEAN NOT NULL DEFAULT FALSE;
-    ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email_auth JSONB NOT NULL DEFAULT '{}'::jsonb;
-    ALTER TABLE app_users ADD COLUMN IF NOT EXISTS website_width TEXT NOT NULL DEFAULT 'full' CHECK (website_width IN ('full', 'limited'));
-    ALTER TABLE app_users ADD COLUMN IF NOT EXISTS website_palette TEXT NOT NULL DEFAULT 'teal' CHECK (website_palette IN ('teal', 'coffee'));
-
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS title TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS citation TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS retrieval_status TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS pdf_name TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS file_name TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS mime_type TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS size INTEGER;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS checksum TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS storage_path TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS uploaded_by_user_id TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS uploaded_by_user_name TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS full_text_status TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS full_text_status_label TEXT;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS full_text_vote_count INTEGER;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS full_text_required_votes INTEGER;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS is_pdf_validated BOOLEAN;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS validation_notes JSONB;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS notes INTEGER;
-    ALTER TABLE review_reports ADD COLUMN IF NOT EXISTS payload JSONB;
-  `);
-}
-
 function normalizeTheme(value) {
   return value === "light" || value === "dark" ? value : "system";
 }
@@ -698,11 +436,9 @@ async function readAuthAccount(client, action, identifier, excludedUserIds) {
     : `'isAdmin', is_admin, 'emailAuth', jsonb_build_object(
          'verificationRequired', email_auth->'verificationRequired', 'sessionVersion', email_auth->'sessionVersion')`;
   const condition = action === "read-login-account" ? "lower(email) = $1" : "id = $1";
-  // Resolve the profile columns too, so a session on a pre-migration database
-  // still initializes them before the first profile PATCH.
   const result = await client.query(`
     WITH first_admin AS (
-      SELECT email, website_width, website_palette FROM app_users WHERE is_admin AND id <> ALL($2::text[])
+      SELECT email FROM app_users WHERE is_admin AND id <> ALL($2::text[])
       ORDER BY created_at ASC, id ASC LIMIT 1
     )
     SELECT COALESCE((SELECT email <> '' FROM first_admin), FALSE) AS ready,
@@ -1831,22 +1567,10 @@ async function run() {
 
   try {
     if (action === "read-auth-config") {
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS auth_settings (
-          id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-          registration_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-      `);
-      await client.query("ALTER TABLE auth_settings ADD COLUMN IF NOT EXISTS transactional_email_enabled BOOLEAN NOT NULL DEFAULT FALSE");
       const result = await client.query("SELECT registration_enabled, transactional_email_enabled FROM auth_settings WHERE id = 1");
       process.stdout.write(JSON.stringify({ registrationEnabled: result.rows[0]?.registration_enabled ?? true, transactionalEmailEnabled: result.rows[0]?.transactional_email_enabled ?? false }));
       return;
     }
-
-    // Schema setup takes exclusive locks on review tables. Existing sessions
-    // can authenticate without those locks even while a review is being edited.
-    if (action !== "read-session-account") await ensureSchema(client);
 
     if (action === "read") {
       const { state } = await readStateSnapshot(client);
@@ -1866,12 +1590,7 @@ async function run() {
     }
     if (action === "read-login-account" || action === "read-session-account") {
       const identifier = action === "read-login-account" ? parsed.email : parsed.userId;
-      const readAccount = () => readAuthAccount(client, action, identifier, parsed.excludedUserIds);
-      const account = await readAccount().catch(async (error) => {
-        if (action !== "read-session-account" || !["42P01", "42703"].includes(error.code)) throw error;
-        await ensureSchema(client);
-        return readAccount();
-      });
+      const account = await readAuthAccount(client, action, identifier, parsed.excludedUserIds);
       process.stdout.write(JSON.stringify(account));
       return;
     }

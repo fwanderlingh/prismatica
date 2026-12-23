@@ -24,23 +24,13 @@ const pool = globalPool.__prismaticaPresencePool ?? new Pool({
   query_timeout: 5_000
 });
 globalPool.__prismaticaPresencePool = pool;
-let schemaReady: Promise<void> | null = null;
 
-async function ensureSchema() {
+function requireDatabase() {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required to track connected users.");
-  schemaReady ??= (async () => {
-    await pool.query(`CREATE TABLE IF NOT EXISTS website_user_presence (
-      session_key TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )`);
-    await pool.query("CREATE INDEX IF NOT EXISTS website_user_presence_last_seen ON website_user_presence (last_seen_at)");
-  })().catch(error => { schemaReady = null; throw error; });
-  await schemaReady;
 }
 
 export async function recordUserPresence(userId: string, sessionKey: string) {
-  await ensureSchema();
+  requireDatabase();
   // Expired presence is temporary operational data, not a browsing history.
   await pool.query("DELETE FROM website_user_presence WHERE last_seen_at <= NOW() - make_interval(secs => $1)", [presenceWindowSeconds]);
   const result = await pool.query(`
@@ -53,12 +43,12 @@ export async function recordUserPresence(userId: string, sessionKey: string) {
 }
 
 export async function clearUserPresence(sessionKey: string) {
-  await ensureSchema();
+  requireDatabase();
   await pool.query("DELETE FROM website_user_presence WHERE session_key = $1", [sessionKey]);
 }
 
 export async function getConnectedUsersForAdmin(userId: string): Promise<UserPresenceSnapshot | null> {
-  await ensureSchema();
+  requireDatabase();
   const admin = await pool.query("SELECT id FROM app_users WHERE id = $1 AND is_admin = TRUE", [userId]);
   if (admin.rows.length === 0) return null;
   const result = await pool.query(`

@@ -41,10 +41,18 @@ ordering and existing exclusion decisions. TypeScript, API authorization, audit 
 progress regression checks also passed. No live database or application server was
 used for these measurements.
 
+## PostgreSQL startup
+
+Next.js applies pending migrations at startup. The same migration runner is
+available through `npm run db:init`. The app tracks completed files in
+`prismatica_schema_migrations`. Normal requests no longer run schema setup.
+The `npm run check:schema` test blocks schema changes while exercising
+authentication, workspace reads, imports, checkouts, and decisions.
+
 ## Remaining architectural work
 
 `serverStore.ts` still invokes the PostgreSQL helper through `execFileSync`. The
-helper opens a connection and runs schema initialization for each invocation.
+helper opens a connection for each invocation.
 Many mutations also rewrite complete state tables. These paths can block other
 requests and dominate response time after the in-memory calculations improve.
 
