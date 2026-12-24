@@ -5,7 +5,7 @@ export async function GET(_request: Request, context: { params: Promise<{ projec
   try {
     const userId = await requireSessionUserId();
     const { projectId } = await context.params;
-    return jsonOk({ reports: getReportsForProjectForUser(userId, projectId) });
+    return jsonOk({ reports: await getReportsForProjectForUser(userId, projectId) });
   } catch (error) {
     return jsonError(error);
   }

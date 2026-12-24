@@ -6,7 +6,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ proje
     const userId = await requireSessionUserId();
     const { projectId } = await context.params;
     const body = await readJsonBody(request);
-    return jsonOk(updateProjectForUser(userId, projectId, body));
+    return jsonOk(await updateProjectForUser(userId, projectId, body));
   } catch (error) {
     return jsonError(error);
   }
@@ -16,7 +16,7 @@ export async function DELETE(_request: Request, context: { params: Promise<{ pro
   try {
     const userId = await requireSessionUserId();
     const { projectId } = await context.params;
-    return jsonOk(deleteProjectForUser(userId, projectId));
+    return jsonOk(await deleteProjectForUser(userId, projectId));
   } catch (error) {
     return jsonError(error);
   }

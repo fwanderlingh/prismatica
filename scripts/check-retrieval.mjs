@@ -104,7 +104,7 @@ try {
     await saving;
     assert.deepEqual(pending, ['retrieval', null]);
     assert.equal(messages.at(-1), fails ? 'Retrieval status could not be saved.' : 'Retrieval status updated.');
-    const refreshed = store.getAppStateForUser(admin.id);
+    const refreshed = await store.getAppStateForUser(admin.id);
     assert.equal(currentReport(refreshed).retrievalStatus, fails ? 'not_sought' : 'sought', 'the saved status survives reloading');
     assert.equal(refreshed.decisions.filter(item => item.stage === 'full_text').length, 0);
     assert.equal(selectors.getActiveFullTextReports(project, refreshed.reports, refreshed.decisions, admin.id).length, 1);
@@ -123,36 +123,36 @@ try {
 
   reset();
   for (const retrievalStatus of ['not_sought', 'sought', 'not_retrieved']) {
-    update({ retrievalStatus });
+    await update({ retrievalStatus });
     for (const decisionValue of ['include', 'exclude']) {
-      assert.throws(() => update({ decisionValue, exclusionReasonId: 'Wrong population' }), /full text is retrieved/);
+      await assert.rejects(() => update({ decisionValue, exclusionReasonId: 'Wrong population' }), /full text is retrieved/);
     }
   }
-  assert.throws(() => update({ retrievalStatus: 'invalid' }), /valid retrieval status/);
+  await assert.rejects(() => update({ retrievalStatus: 'invalid' }), /valid retrieval status/);
 
   reset();
-  store.updateScreeningCheckoutForUser(admin.id, { projectId: project.id, stage: 'full_text', reportId: report.id, action: 'acquire' });
-  let payload = update({ retrievalStatus: 'not_retrieved' });
+  await store.updateScreeningCheckoutForUser(admin.id, { projectId: project.id, stage: 'full_text', reportId: report.id, action: 'acquire' });
+  let payload = await update({ retrievalStatus: 'not_retrieved' });
   assert.equal(payload.decisions.filter(item => item.stage === 'full_text').length, 0, 'unavailable reports do not create exclusion votes');
   assert.equal(selectors.getActiveFullTextReports(project, payload.reports, payload.decisions, admin.id).length, 0);
   assert.equal(selectors.isFullTextReportComplete(currentReport(payload), project), true);
   assert.equal(JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE)).screeningCheckouts.length, 0);
-  store.updateScreeningCheckoutForUser(admin.id, { projectId: project.id, stage: 'full_text', reportId: report.id });
+  await store.updateScreeningCheckoutForUser(admin.id, { projectId: project.id, stage: 'full_text', reportId: report.id });
   assert.equal(JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE)).screeningCheckouts.length, 0, 'closed retrieval cannot be checked out');
-  payload = store.reopenFullTextDecisionForUser(admin.id, project.id, report.id);
+  payload = await store.reopenFullTextDecisionForUser(admin.id, project.id, report.id);
   assert.equal(currentReport(payload).retrievalStatus, 'sought');
   assert.equal(selectors.getActiveFullTextReports(project, payload.reports, payload.decisions, admin.id).length, 1);
   assert.equal(selectors.isFullTextReportComplete(currentReport(payload), project), false);
 
   // Reading a full text outside the app is sufficient; no PDF upload is required.
-  payload = update({ retrievalStatus: 'retrieved', decisionValue: 'include' });
+  payload = await update({ retrievalStatus: 'retrieved', decisionValue: 'include' });
   assert.equal(payload.decisions.filter(item => item.stage === 'full_text' && item.isCurrent).length, 1);
   for (const retrievalStatus of ['not_sought', 'sought', 'not_retrieved']) {
-    assert.throws(() => update({ retrievalStatus }), /must remain retrieved/);
+    await assert.rejects(() => update({ retrievalStatus }), /must remain retrieved/);
   }
-  store.reopenFullTextDecisionForUser(admin.id, project.id, report.id);
-  update({ retrievalStatus: 'sought' });
-  payload = update({ retrievalStatus: 'retrieved', decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
+  await store.reopenFullTextDecisionForUser(admin.id, project.id, report.id);
+  await update({ retrievalStatus: 'sought' });
+  payload = await update({ retrievalStatus: 'retrieved', decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
   const pendingCounts = selectors.getCountsForProject(payload.projects[0], payload.studies, payload.reports, payload.decisions);
   assert.equal(pendingCounts.reportsAssessed, 1);
   assert.equal(pendingCounts.reportsExcludedWithReasons['Wrong population'], 0, 'one vote cannot finalize a report requiring two independent reviews');
@@ -161,7 +161,7 @@ try {
   stateWithSecondReviewer.users.push(secondReviewer);
   stateWithSecondReviewer.projects[0].memberIds.push(secondReviewer.id);
   fs.writeFileSync(process.env.PRISMATICA_DATA_FILE, JSON.stringify(stateWithSecondReviewer));
-  payload = store.updateReportForUser(secondReviewer.id, project.id, report.id, { decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
+  payload = await store.updateReportForUser(secondReviewer.id, project.id, report.id, { decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
   const assessedCounts = selectors.getCountsForProject(payload.projects[0], payload.studies, payload.reports, payload.decisions);
   assert.equal(assessedCounts.reportsAssessed, 1);
   assert.equal(assessedCounts.reportsNotRetrieved, 0);
@@ -172,7 +172,7 @@ try {
   payload = await store.uploadReportPdfForUser(admin.id, project.id, report.id, { fileName: 'test.pdf', mimeType: 'application/pdf', size: pdf.length, contentBase64: pdf.toString('base64') });
   assert.equal(currentReport(payload).retrievalStatus, 'retrieved');
   assert.ok(currentReport(payload).storagePath.startsWith(temp));
-  assert.throws(() => update({ retrievalStatus: 'not_retrieved' }), /must remain retrieved/);
+  await assert.rejects(() => update({ retrievalStatus: 'not_retrieved' }), /must remain retrieved/);
   const uploadedPath = currentReport(payload).storagePath;
   const originalRename = fs.renameSync;
   try {
@@ -187,7 +187,7 @@ try {
     fs.renameSync = originalRename;
   }
   assert.deepEqual(fs.readFileSync(uploadedPath), pdf);
-  assert.equal(currentReport(store.getAppStateForUser(admin.id)).storagePath, uploadedPath);
+  assert.equal(currentReport(await store.getAppStateForUser(admin.id)).storagePath, uploadedPath);
   const originalUnlink = fs.unlinkSync;
   try {
     fs.unlinkSync = file => {
@@ -202,10 +202,10 @@ try {
   }
   assert.ok(fs.existsSync(uploadedPath));
   await assert.rejects(store.getReportPdfForUser(admin.id, project.id, report.id), { status: 404 });
-  update({ retrievalStatus: 'not_retrieved' });
+  await update({ retrievalStatus: 'not_retrieved' });
   await store.retryPendingPdfDeletions();
   assert.ok(!fs.existsSync(uploadedPath));
-  assert.equal(currentReport(store.getAppStateForUser(admin.id)).retrievalStatus, 'not_retrieved');
+  assert.equal(currentReport(await store.getAppStateForUser(admin.id)).retrievalStatus, 'not_retrieved');
 
   const reports = ['not_sought', 'sought', 'retrieved', 'not_retrieved'].map((retrievalStatus, index) => ({ ...report, id: `report-${index}`, retrievalStatus }));
   const counts = selectors.getCountsForProject(project, [study], reports);
@@ -228,20 +228,20 @@ try {
     reports: state.reports.filter(item => item.projectId === project.id),
     decisions: state.decisions, dedupCandidates: [], recordsIdentified: 1, studiesIncluded: 1
   });
-  let blindPayload = store.getAppStateForUser(reviewer.id);
+  let blindPayload = await store.getAppStateForUser(reviewer.id);
   assert.equal(blindPayload.decisions.length, 0, 'blind reviewer cannot see the owner vote');
   assert.equal(phaseAccess(blindPayload).fullText, true, 'aggregate screening status unlocks full text');
-  update({ retrievalStatus: 'retrieved', decisionValue: 'include' });
-  assert.equal(phaseAccess(store.getAppStateForUser(reviewer.id)).extraction, false, 'one full-text vote is insufficient');
-  store.updateScreeningCheckoutForUser(voter.id, { projectId: project.id, stage: 'full_text', reportId: report.id, action: 'acquire' });
-  store.updateReportForUser(voter.id, project.id, report.id, { decisionValue: 'include' });
-  blindPayload = store.getAppStateForUser(reviewer.id);
+  await update({ retrievalStatus: 'retrieved', decisionValue: 'include' });
+  assert.equal(phaseAccess(await store.getAppStateForUser(reviewer.id)).extraction, false, 'one full-text vote is insufficient');
+  await store.updateScreeningCheckoutForUser(voter.id, { projectId: project.id, stage: 'full_text', reportId: report.id, action: 'acquire' });
+  await store.updateReportForUser(voter.id, project.id, report.id, { decisionValue: 'include' });
+  blindPayload = await store.getAppStateForUser(reviewer.id);
   assert.equal(blindPayload.decisions.length, 0);
   assert.equal(phaseAccess(blindPayload).extraction, true, 'aggregate full-text status unlocks extraction');
-  store.reopenFullTextDecisionForUser(admin.id, project.id, report.id);
-  assert.equal(phaseAccess(store.getAppStateForUser(reviewer.id)).extraction, false, 'reopening full text relocks extraction');
-  store.reopenTitleAbstractDecisionForUser(admin.id, project.id, study.id);
-  assert.equal(phaseAccess(store.getAppStateForUser(reviewer.id)).fullText, false, 'reopening screening relocks full text');
+  await store.reopenFullTextDecisionForUser(admin.id, project.id, report.id);
+  assert.equal(phaseAccess(await store.getAppStateForUser(reviewer.id)).extraction, false, 'reopening full text relocks extraction');
+  await store.reopenTitleAbstractDecisionForUser(admin.id, project.id, study.id);
+  assert.equal(phaseAccess(await store.getAppStateForUser(reviewer.id)).fullText, false, 'reopening screening relocks full text');
   reset();
   const staleState = JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE));
   staleState.projects[0].recordsTotal = 2;
@@ -249,22 +249,22 @@ try {
   staleState.projects[0].requireSequentialPhases = true;
   staleState.studies.push({ ...study, id: 'unfinished-study', stage: 'title_abstract' });
   fs.writeFileSync(process.env.PRISMATICA_DATA_FILE, JSON.stringify(staleState));
-  assert.equal(store.getAppStateForUser(admin.id).projects[0].stage, 'screening', 'resync persists the first unfinished sequential phase');
+  assert.equal((await store.getAppStateForUser(admin.id)).projects[0].stage, 'screening', 'resync persists the first unfinished sequential phase');
   assert.equal(JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE)).projects[0].stage, 'screening');
   // PostgreSQL reads skip the full resync: old stored stages must still be corrected in API responses.
-  const childProcess = require('node:child_process');
-  const originalExec = childProcess.execFileSync;
+  const postgresState = require(path.join(out, 'lib/postgresState.js'));
+  const runPostgresStateIo = postgresState.runPostgresStateIo;
   try {
     process.env.PRISMATICA_STORAGE_MODE = 'postgres';
-    childProcess.execFileSync = (_file, args) => {
-      assert.equal(args[1], 'read-workspace-state', 'reading a stale stage must not rewrite the database');
-      return JSON.stringify({ ready: true, state: staleState });
+    postgresState.runPostgresStateIo = async action => {
+      assert.equal(action, 'read-workspace-state', 'reading a stale stage must not rewrite the database');
+      return { ready: true, state: structuredClone(staleState) };
     };
-    assert.equal(store.getAppStateForUser(admin.id).projects[0].stage, 'screening');
+    assert.equal((await store.getAppStateForUser(admin.id)).projects[0].stage, 'screening');
     staleState.projects[0].requireSequentialPhases = false;
-    assert.equal(store.getAppStateForUser(admin.id).projects[0].stage, 'full_text', 'parallel phase labels remain unchanged');
+    assert.equal((await store.getAppStateForUser(admin.id)).projects[0].stage, 'full_text', 'parallel phase labels remain unchanged');
   } finally {
-    childProcess.execFileSync = originalExec;
+    postgresState.runPostgresStateIo = runPostgresStateIo;
     process.env.PRISMATICA_STORAGE_MODE = 'file';
   }
   console.log('Retrieval checks passed: immediate progress saves, save failures, decisions, PDFs, counts, queue completion, and reopening.');

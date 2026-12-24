@@ -34,12 +34,12 @@ try {
   // Test actual payload and mutation functions using an isolated in-memory state.
   const storePath = path.join(out, 'lib/serverStore.js');
   fs.appendFileSync(storePath, `
-const __originalReadState = readState;
+const __originalReadState = readFileState;
 const __originalWriteState = writeState;
 exports.__blindVoteTest = {
   buildPayload,
-  useState(state) { readState = () => state; writeState = () => {}; },
-  restoreIo() { readState = __originalReadState; writeState = __originalWriteState; }
+  useState(state) { readFileState = () => state; writeState = async () => {}; },
+  restoreIo() { readFileState = __originalReadState; writeState = __originalWriteState; }
 };
 `);
   process.env.PRISMATICA_STORAGE_MODE = 'file';
@@ -120,13 +120,13 @@ exports.__blindVoteTest = {
       ]
     };
   }
-  function test(name, run) {
-    run();
+  async function test(name, run) {
+    await run();
     passed += 1;
     process.stdout.write(`PASS ${name}\n`);
   }
 
-  test('blind payload protects other reviewers for owner, admin, voting reviewer, and new reviewer', () => {
+  await test('blind payload protects other reviewers for owner, admin, voting reviewer, and new reviewer', () => {
     for (const user of users) {
       const state = fixture();
       const storedDecisions = structuredClone(state.decisions);
@@ -153,7 +153,7 @@ exports.__blindVoteTest = {
     }
   });
 
-  test('final full-text outcomes preserve blind PRISMA totals without exposing partial vote reasons', () => {
+  await test('final full-text outcomes preserve blind PRISMA totals without exposing partial vote reasons', () => {
     const state = fixture();
     for (const user of users) {
       const conflict = internal.buildPayload(state, user.id).reports[0];
@@ -176,7 +176,7 @@ exports.__blindVoteTest = {
     assert.equal(pending.fullTextExclusionReasonId, undefined, 'an independent reviewer cannot see a pending vote reason');
   });
 
-  test('nonblind payload retains decision history, conflict votes, and user audit actions for every role', () => {
+  await test('nonblind payload retains decision history, conflict votes, and user audit actions for every role', () => {
     for (const user of users) {
       const state = fixture();
       state.projects[0].blindMode = false;
@@ -187,7 +187,7 @@ exports.__blindVoteTest = {
     }
   });
 
-  test('legacy automatic audit entries stay stored but hidden regardless of role, author, or blind mode', () => {
+  await test('legacy automatic audit entries stay stored but hidden regardless of role, author, or blind mode', () => {
     const automaticActions = [
       'Advanced study to full-text review',
       'Created full-text report',
@@ -217,7 +217,7 @@ exports.__blindVoteTest = {
     }
   });
 
-  test('legacy audit names cannot reveal historical votes even when names are reused', () => {
+  await test('legacy audit names cannot reveal historical votes even when names are reused', () => {
     const state = fixture();
     state.events = [
       { ...event('own-legacy', 'owner', 'Voted Include'), actorId: undefined },
@@ -235,7 +235,7 @@ exports.__blindVoteTest = {
     assert.deepEqual(internal.buildPayload(state, 'owner').events, state.events);
   });
 
-  test('blind filtering is project specific and cannot reveal inaccessible project events', () => {
+  await test('blind filtering is project specific and cannot reveal inaccessible project events', () => {
     const state = fixture();
     const openProject = { ...state.projects[0], id: 'open-project', blindMode: false };
     const privateProject = { ...state.projects[0], id: 'private-project', ownerId: 'peer', ownerIds: ['peer'], memberIds: ['peer'] };
@@ -261,113 +261,113 @@ exports.__blindVoteTest = {
   }
   const vote = (userId, studyId, decisionValue) => store.addScreeningDecisionForUser(userId, { projectId, studyId, decisionValue });
 
-  test('a vote creating a conflict checks out another available paper and hides the other vote', () => {
+  await test('a vote creating a conflict checks out another available paper and hides the other vote', async () => {
     const state = queueFixture();
-    const payload = vote('owner', 'conflict-paper', 'include');
+    const payload = await vote('owner', 'conflict-paper', 'include');
     assert.deepEqual(state.screeningCheckouts.filter(checkout => checkout.userId === 'owner').map(checkout => checkout.studyId), ['next-paper']);
     assert.ok(payload.decisions.every(entry => entry.userId === 'owner'));
     assert.equal(payload.workflowConflicts[0].decisions.length, 1);
     assert.equal(state.events.find(entry => entry.action === 'Voted Include').actorId, 'owner');
     assert.equal(payload.studies.find(entry => entry.id === 'conflict-paper').titleAbstractStatus, 'conflict');
-    vote('owner', 'next-paper', 'include');
+    await vote('owner', 'next-paper', 'include');
     assert.ok(state.screeningCheckouts.some(checkout => checkout.userId === 'owner' && checkout.studyId === 'conflict-paper'),
       'the conflict remains available after other papers are completed');
   });
 
-  test('another reviewer can settle a deferred conflict before the original voter revisits it', () => {
+  await test('another reviewer can settle a deferred conflict before the original voter revisits it', async () => {
     const state = queueFixture();
-    vote('owner', 'conflict-paper', 'include');
-    vote('reviewer', 'conflict-paper', 'exclude');
-    const payload = store.getAppStateForUser('owner');
+    await vote('owner', 'conflict-paper', 'include');
+    await vote('reviewer', 'conflict-paper', 'exclude');
+    const payload = await store.getAppStateForUser('owner');
     assert.equal(payload.studies.find(entry => entry.id === 'conflict-paper').titleAbstractStatus, 'excluded_abstract');
     assert.equal(payload.workflowConflicts.length, 0);
     assert.ok(!selectors.getActiveTitleAbstractStudies(state.projects[0], payload.studies, payload.decisions, 'owner').some(entry => entry.id === 'conflict-paper'));
   });
 
-  test('older own conflicts precede a conflict created by the latest vote', () => {
+  await test('older own conflicts precede a conflict created by the latest vote', async () => {
     const state = queueFixture();
     state.studies = [state.studies[0], study('older-conflict')];
     state.decisions.unshift(
       decision('older-own-vote', 'owner', 'older-conflict', 'include'),
       decision('older-peer-vote', 'peer', 'older-conflict', 'exclude')
     );
-    vote('owner', 'conflict-paper', 'include');
+    await vote('owner', 'conflict-paper', 'include');
     assert.ok(state.screeningCheckouts.some(checkout => checkout.userId === 'owner' && checkout.studyId === 'older-conflict'));
   });
 
-  test('a newly conflicted paper remains available when it is the only remaining paper', () => {
+  await test('a newly conflicted paper remains available when it is the only remaining paper', async () => {
     const state = queueFixture();
     state.studies = [state.studies[0]];
-    vote('owner', 'conflict-paper', 'include');
+    await vote('owner', 'conflict-paper', 'include');
     assert.ok(state.screeningCheckouts.some(checkout => checkout.userId === 'owner' && checkout.studyId === 'conflict-paper'));
   });
 
-  test('a prior voter can exclusively reserve a screening conflict and other voters cannot revise it', () => {
+  await test('a prior voter can exclusively reserve a screening conflict and other voters cannot revise it', async () => {
     const state = fixture();
     internal.useState(state);
     const acquire = (userId, checkoutId) => store.updateScreeningCheckoutForUser(userId, {
       projectId, studyId: 'screening-paper', stage: 'title_abstract', action: 'acquire', checkoutId
     });
-    let payload = acquire('owner', 'original-reservation');
+    let payload = await acquire('owner', 'original-reservation');
     let record = payload.studies.find(entry => entry.id === 'screening-paper');
     assert.equal(record.titleAbstractCheckedOutByCurrentUser, true);
     assert.equal(record.titleAbstractActiveViewerCount, 1);
-    payload = acquire('peer', 'blocked-reservation');
+    payload = await acquire('peer', 'blocked-reservation');
     record = payload.studies.find(entry => entry.id === 'screening-paper');
     assert.equal(record.titleAbstractCheckedOutByCurrentUser, false);
     assert.equal(record.titleAbstractActiveViewerCount, 1);
     assert.ok(!selectors.getActiveTitleAbstractStudies(state.projects[0], payload.studies, payload.decisions, 'peer').some(entry => entry.id === 'screening-paper'));
     const before = structuredClone(state.decisions);
     for (const userId of ['peer', 'reviewer']) {
-      assert.throws(() => vote(userId, 'screening-paper', 'exclude'), error => error.status === 409 && /Another reviewer/.test(error.message));
+      await assert.rejects(() => vote(userId, 'screening-paper', 'exclude'), error => error.status === 409 && /Another reviewer/.test(error.message));
       assert.deepEqual(state.decisions, before, 'rejected conflict revisions must preserve all votes');
     }
-    payload = acquire('owner', 'renewed-reservation');
+    payload = await acquire('owner', 'renewed-reservation');
     assert.equal(payload.studies.find(entry => entry.id === 'screening-paper').titleAbstractCheckedOutByCurrentUser, true);
-    store.updateScreeningCheckoutForUser('owner', {
+    await store.updateScreeningCheckoutForUser('owner', {
       projectId, studyId: 'screening-paper', stage: 'title_abstract', action: 'release', checkoutId: 'original-reservation'
     });
     assert.ok(state.screeningCheckouts.some(checkout => checkout.checkoutId === 'renewed-reservation'), 'late release cannot remove the newer reservation');
-    payload = vote('owner', 'screening-paper', 'exclude');
+    payload = await vote('owner', 'screening-paper', 'exclude');
     assert.equal(payload.studies.find(entry => entry.id === 'screening-paper').titleAbstractStatus, 'excluded_abstract');
   });
 
-  test('a prior voter can exclusively reserve a full-text conflict and release it for another reviewer', () => {
+  await test('a prior voter can exclusively reserve a full-text conflict and release it for another reviewer', async () => {
     const state = fixture();
     internal.useState(state);
     const checkout = (userId, action, checkoutId) => store.updateScreeningCheckoutForUser(userId, {
       projectId, reportId: 'full-text-report', stage: 'full_text', action, checkoutId
     });
-    let payload = checkout('owner', 'acquire', 'full-text-reservation');
+    let payload = await checkout('owner', 'acquire', 'full-text-reservation');
     let record = payload.reports.find(entry => entry.id === 'full-text-report');
     assert.equal(record.fullTextCheckedOutByCurrentUser, true);
     assert.equal(record.fullTextActiveViewerCount, 1);
-    payload = checkout('peer', 'acquire', 'blocked-full-text-reservation');
+    payload = await checkout('peer', 'acquire', 'blocked-full-text-reservation');
     record = payload.reports.find(entry => entry.id === 'full-text-report');
     assert.equal(record.fullTextCheckedOutByCurrentUser, false);
     assert.equal(record.fullTextActiveViewerCount, 1);
     const before = structuredClone(state.decisions);
     for (const userId of ['peer', 'reviewer']) {
-      assert.throws(() => store.updateReportForUser(userId, projectId, 'full-text-report', { decisionValue: 'include' }),
+      await assert.rejects(() => store.updateReportForUser(userId, projectId, 'full-text-report', { decisionValue: 'include' }),
         error => error.status === 409 && /Another reviewer/.test(error.message));
       assert.deepEqual(state.decisions, before);
     }
-    checkout('owner', 'release', 'full-text-reservation');
-    payload = checkout('peer', 'acquire', 'next-full-text-reservation');
+    await checkout('owner', 'release', 'full-text-reservation');
+    payload = await checkout('peer', 'acquire', 'next-full-text-reservation');
     assert.equal(payload.reports.find(entry => entry.id === 'full-text-report').fullTextCheckedOutByCurrentUser, true);
-    payload = store.updateReportForUser('peer', projectId, 'full-text-report', { decisionValue: 'include' });
+    payload = await store.updateReportForUser('peer', projectId, 'full-text-report', { decisionValue: 'include' });
     assert.equal(payload.reports.find(entry => entry.id === 'full-text-report').fullTextStatus, 'advance_extraction');
     assert.equal(state.events.find(entry => entry.action === 'Full-text Include').actorId, 'peer');
   });
 
-  test('expired conflict reservations permit another reviewer to decide', () => {
+  await test('expired conflict reservations permit another reviewer to decide', async () => {
     const state = fixture();
     state.screeningCheckouts = [{
       projectId, stage: 'title_abstract', studyId: 'screening-paper', userId: 'owner',
       checkoutId: 'expired-reservation', checkedOutAt: stamp, expiresAt: '2020-01-01T00:00:00Z'
     }];
     internal.useState(state);
-    const payload = vote('reviewer', 'screening-paper', 'exclude');
+    const payload = await vote('reviewer', 'screening-paper', 'exclude');
     assert.equal(payload.studies.find(entry => entry.id === 'screening-paper').titleAbstractStatus, 'excluded_abstract');
   });
 

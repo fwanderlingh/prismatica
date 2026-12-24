@@ -49,14 +49,33 @@ available through `npm run db:init`. The app tracks completed files in
 The `npm run check:schema` test blocks schema changes while exercising
 authentication, workspace reads, imports, checkouts, and decisions.
 
+## PostgreSQL request handling
+
+`lib/postgresState.ts` checks out a client from a shared `pg.Pool` for each
+state operation. The application passes objects directly to the query functions
+in `lib/postgresQueries.mjs`. Login, session checks, workspace reads and writes
+can now wait for PostgreSQL without blocking Node's request-processing thread.
+The standalone command and the MinIO backfill call the same query functions.
+
+## Authentication and workspace loading
+
+PostgreSQL login retrieves one account, releases the connection during
+password verification and rechecks the credentials and session version.
+The response sets the session cookie and includes only the signed-in profile.
+The browser then requests `GET /api/app-state` and can retry that request
+independently. The JSON backend still parses its single file during login.
+
+`npm run check:workspace` holds an exclusive lock on `review_studies` and
+verifies that login and a session lookup finish while the workspace read is
+still waiting. It also checks connection reuse, rollback and a 21 MiB workspace
+read. `npm run check:email` tests registration, confirmation, password recovery
+and cookie revocation while review tables are unavailable.
+
 ## Remaining architectural work
 
-`serverStore.ts` still invokes the PostgreSQL helper through `execFileSync`. The
-helper opens a connection for each invocation.
-Many mutations also rewrite complete state tables. These paths can block other
-requests and dominate response time after the in-memory calculations improve.
-
-Moving to asynchronous pooled database access and incremental transactions is a
-separate change requiring concurrency, conflict, authorization, and rollback tests.
+Screening still loads a global snapshot. Many mutations also rewrite complete
+state tables. These operations can contend for database locks and occupy
+pool connections. Project-scoped reads and targeted writes would reduce both
+the data transferred and the time spent holding locks.
 Large queues also still render all their rows; windowed rendering would require
 checking selection, keyboard navigation, and accessibility carefully.

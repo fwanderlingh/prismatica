@@ -20,7 +20,7 @@ export async function PATCH(request: Request) {
         ? { pdfUploadMaxSizeMb: Number(body.pdfUploadMaxSizeMb) }
         : {})
     };
-    const payload = updateReviewSettingsForUser(adminUserId, settings);
+    const payload = await updateReviewSettingsForUser(adminUserId, settings);
     await syncReviewSettingsToPostgres();
     return jsonOk(payload);
   } catch (error) {

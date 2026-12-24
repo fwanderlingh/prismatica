@@ -1,3 +1,4 @@
+import { writeUsers, readRelationalState } from "../lib/postgresQueries.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -49,25 +50,25 @@ try {
     version: 1, users: [legacyUser, secondUser], projects: [], imports: [], studies: [], reports: [], decisions: [], events: [], dedupCandidates: []
   }));
   const store = require(path.join(out, "lib/serverStore.js"));
-  const reloadUser = (userId = legacyUser.id) => store.getAppStateForUser(userId).currentUser;
+  const reloadUser = async (userId = legacyUser.id) => (await store.getAppStateForUser(userId)).currentUser;
   const persistedUser = () => JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, "utf8")).users.find(user => user.id === legacyUser.id);
-  assert.equal(reloadUser().websitePalette, "teal", "legacy accounts keep the current Teal palette");
+  assert.equal((await reloadUser()).websitePalette, "teal", "legacy accounts keep the current Teal palette");
   assert.equal(persistedUser().websitePalette, "teal", "normalizing legacy state persists its palette default");
   assert.equal((await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "coffee" })).currentUser.websitePalette, "coffee");
   assert.equal(persistedUser().websitePalette, "coffee", "Coffee is written to storage");
-  assert.equal(reloadUser().websitePalette, "coffee", "Coffee survives a fresh state read");
-  assert.equal(store.loginUser(legacyUser.email, password).currentUser.websitePalette, "coffee", "Coffee is restored on login");
+  assert.equal((await reloadUser()).websitePalette, "coffee", "Coffee survives a fresh state read");
+  assert.equal((await store.loginUser(legacyUser.email, password)).currentUser.websitePalette, "coffee", "Coffee is restored on login");
   for (const changes of [{ name: "Updated Reviewer" }, { websiteTheme: "light" }, { websiteWidth: "full" }]) {
     assert.equal((await store.updateCurrentUserForUser(legacyUser.id, changes)).currentUser.websitePalette, "coffee", "other profile changes preserve Coffee when palette is omitted");
   }
-  assert.equal(reloadUser().websiteTheme, "light");
-  assert.equal(reloadUser().websiteWidth, "full");
+  assert.equal((await reloadUser()).websiteTheme, "light");
+  assert.equal((await reloadUser()).websiteWidth, "full");
   await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "teal" });
-  assert.equal(reloadUser().websitePalette, "teal", "switching back to Teal survives reload");
+  assert.equal((await reloadUser()).websitePalette, "teal", "switching back to Teal survives reload");
   await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "coffee" });
   await store.updateCurrentUserForUser(legacyUser.id, { websitePalette: "unknown-palette" });
-  assert.equal(reloadUser().websitePalette, "teal", "unsupported stored preferences use the existing Teal palette");
-  assert.equal(reloadUser(secondUser.id).websitePalette, "teal", "another account retains its own preference");
+  assert.equal((await reloadUser()).websitePalette, "teal", "unsupported stored preferences use the existing Teal palette");
+  assert.equal((await reloadUser(secondUser.id)).websitePalette, "teal", "another account retains its own preference");
 
   // Run PostgreSQL serialization and migration functions against a query double.
   // No connection or deployment credentials are needed for these round trips.
@@ -81,17 +82,17 @@ try {
     const columns = query.sql.match(/INSERT INTO app_users\s*\(([\s\S]*?)\)\s*VALUES/)[1].split(",").map(value => value.trim());
     return Object.fromEntries(columns.map((name, index) => [name, query.params[index]]));
   }
-  const pg = scriptFunctions("scripts/postgres-state-io.mjs", ["writeUsers", "readRelationalState"]);
+
   const userSchema = fs.readFileSync(path.join(root, "db/users_preferences.sql"), "utf8");
   assert.match(userSchema, /ADD COLUMN IF NOT EXISTS website_palette TEXT NOT NULL DEFAULT 'teal' CHECK \(website_palette IN \('teal', 'coffee'\)\)/, "existing PostgreSQL installations get an idempotent Teal-default migration");
   assert.doesNotMatch(userSchema, /DROP CONSTRAINT.*website_palette/i, "schema setup does not replace the palette constraint on every run");
   assert.doesNotMatch(userSchema, /ADD CONSTRAINT.*website_palette/i, "schema setup does not add a duplicate palette constraint");
   for (const palette of ["coffee", "teal", undefined]) {
     queries.length = 0;
-    await pg.writeUsers(client, { users: [{ ...legacyUser, websitePalette: palette }] });
+    await writeUsers(client, { users: [{ ...legacyUser, websitePalette: palette }] });
     const row = insertedUser(queries.find(query => query.sql.includes("INSERT INTO app_users")));
     assert.equal(row.website_palette, palette ?? "teal", "PostgreSQL writes the selected palette and defaults old accounts");
-    const state = await pg.readRelationalState({ query: async sql => sql.includes("FROM app_users") ? { rows: [row], rowCount: 1 } : { rows: [], rowCount: 0 } });
+    const state = await readRelationalState({ query: async sql => sql.includes("FROM app_users") ? { rows: [row], rowCount: 1 } : { rows: [], rowCount: 0 } });
     assert.equal(state.users[0].websitePalette, palette ?? "teal", "PostgreSQL reload restores the selected palette");
     assert.equal(state.users[0].websiteTheme, legacyUser.websiteTheme);
     assert.equal(state.users[0].websiteWidth, legacyUser.websiteWidth);
@@ -131,7 +132,7 @@ try {
   const patch = body => PATCH(new Request("http://localhost/api/me", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
   const savedProfile = await patch({ websitePalette: "coffee", id: secondUser.id, isAdmin: true });
   assert.deepEqual(Object.keys(savedProfile), ["currentUser"], "saving a preference returns only the account");
-  assert.deepEqual(savedProfile.currentUser, reloadUser(), "only the signed-in user's public profile is returned");
+  assert.deepEqual(savedProfile.currentUser, await reloadUser(), "only the signed-in user's public profile is returned");
   assert.equal(savedProfile.currentUser.websitePalette, "coffee", "API forwards the saved palette");
   assert.equal(savedProfile.currentUser.isAdmin, false);
   assert.equal((await patch({ organization: "Updated University" })).currentUser.websitePalette, "coffee", "account saves omit and preserve palette");
@@ -144,10 +145,10 @@ try {
   const { renderToStaticMarkup } = require("react-dom/server");
   const { ProfileSection } = require(path.join(out, "components/review-sections/profile-section.js"));
   const noop = () => {};
-  const accountForm = { ...reloadUser(), currentPassword: "", newPassword: "", websitePalette: "coffee", websiteTheme: "dark", websiteWidth: "limited" };
+  const accountForm = { ...await reloadUser(), currentPassword: "", newPassword: "", websitePalette: "coffee", websiteTheme: "dark", websiteWidth: "limited" };
   let selectedPalette;
   const props = {
-    currentUser: reloadUser(), accountForm, accountMessage: "", accountMessageTarget: "preferences", pendingAccountAction: null,
+    currentUser: await reloadUser(), accountForm, accountMessage: "", accountMessageTarget: "preferences", pendingAccountAction: null,
     handleLogout: noop, updateAccount: noop, onAccountNameChange: noop, onAccountOrganizationChange: noop,
     onAccountTitleChange: noop, onAccountCurrentPasswordChange: noop, onAccountNewPasswordChange: noop,
     onAccountPaletteChange: value => { selectedPalette = value; }, onAccountThemeChange: noop, onAccountWidthChange: noop
@@ -221,8 +222,9 @@ try {
       queue.push(effect);
     }
   };
+  const peer = await reloadUser(secondUser.id);
   const scope = {
-    isAuthResolved: false, isAuthenticated: false, activeView: "profile", currentUser: { ...reloadUser(), id: "guest", websiteTheme: "system", websiteWidth: "limited" },
+    isAuthResolved: false, isAuthenticated: false, activeView: "profile", currentUser: { ...await reloadUser(), id: "guest", websiteTheme: "system", websiteWidth: "limited" },
     accountForm: { ...accountForm, websitePalette: "teal" }, pendingAccountAction: null,
     document: { documentElement: { setAttribute: (name, value) => attributes.set(name, value), removeAttribute: name => attributes.delete(name) } },
     window: { location: { protocol: "https:" } },
@@ -235,7 +237,6 @@ try {
       return await patch(body);
     },
     setUsers(update) {
-      const peer = reloadUser(secondUser.id);
       const [other, saved] = update([peer, scope.currentUser]);
       assert.equal(other, peer, "a profile save leaves other members alone");
       scope.currentUser = saved;
@@ -284,10 +285,10 @@ try {
   assert.equal(cookieWrites.length, 0, "unresolved auth does not overwrite saved appearance cookies");
   scope.isAuthResolved = true;
   scope.isAuthenticated = true;
-  const savedCoffeeUser = { ...reloadUser(), websitePalette: "coffee", websiteTheme: "dark", websiteWidth: "limited" };
+  const savedCoffeeUser = { ...await reloadUser(), websitePalette: "coffee", websiteTheme: "dark", websiteWidth: "limited" };
   scope.currentUser = savedCoffeeUser;
   assert.deepEqual(render(), [{ palette: "coffee", theme: "dark" }], "refreshing Profile with a saved Coffee/Dark preference never paints the guest form's Teal/System defaults");
-  scope.currentUser = reloadUser(secondUser.id);
+  scope.currentUser = await reloadUser(secondUser.id);
   assert.deepEqual(render(), [{ palette: "teal", theme: "light" }], "switching accounts on Profile paints the new account's own appearance");
   scope.currentUser = savedCoffeeUser;
   assert.deepEqual(render(), [{ palette: "coffee", theme: "dark" }], "switching back to Coffee/Dark does not paint the previous account's form preferences");
@@ -328,7 +329,7 @@ try {
   assert.equal(scope.accountMessage, "Preferences saved.");
   assert.equal(scope.accountForm.name, "Unsaved Name");
   assert.equal(scope.accountForm.newPassword, "draft-password", "saving appearance preserves unsaved account fields");
-  assert.equal(reloadUser().websitePalette, "coffee");
+  assert.equal((await reloadUser()).websitePalette, "coffee");
   assert.equal(cookieJar.get("prismatica_palette"), "coffee", "saving Coffee updates the initial-render preference");
   const beforeNoop = requests.length;
   await scope.updateAccount({ preventDefault: noop }, "preferences");
@@ -342,7 +343,7 @@ try {
   assert.deepEqual(requests.at(-1).body, { name: "Unsaved Name" }, "Save Account sends only changed account fields");
   assert.equal(scope.accountMessage, "Account details saved.");
   assert.equal(scope.accountForm.websitePalette, "teal", "saving the account preserves an unsaved appearance preview");
-  assert.equal(reloadUser().websitePalette, "coffee");
+  assert.equal((await reloadUser()).websitePalette, "coffee");
   assert.equal(scope.currentUser.websiteWidth, "limited", "logout regression retains the signed-in user's limited-width preference");
   const beforeLogoutPaints = paintedWidths.length;
   scope.isAuthenticated = false;
@@ -353,12 +354,12 @@ try {
   assert.equal(attributes.has("data-theme"), false, "resolved guest uses the OS appearance");
   assert.equal(cookieJar.has("prismatica_palette"), false, "resolved guest expires the account's palette cookie");
   assert.equal(cookieJar.has("prismatica_theme"), false, "resolved guest expires the account's appearance cookie");
-  scope.currentUser = reloadUser(secondUser.id);
+  scope.currentUser = await reloadUser(secondUser.id);
   scope.isAuthenticated = true;
   render();
   assert.equal(attributes.get("data-palette"), "teal", "switching accounts applies the other user's palette");
   assert.equal(scope.accountForm.websitePalette, "teal", "switching accounts refreshes the preference form too");
-  scope.currentUser = store.loginUser(legacyUser.email, password).currentUser;
+  scope.currentUser = (await store.loginUser(legacyUser.email, password)).currentUser;
   render();
   assert.equal(attributes.get("data-palette"), "coffee", "logging back in restores the account's saved palette");
   assert.equal(attributes.get("data-width"), "limited", "logging back in restores the account's saved width");
@@ -384,7 +385,7 @@ try {
   await scope.updateAccount({ preventDefault: noop }, "preferences");
   render();
   assert.deepEqual(requests.at(-1).body, { websiteTheme: "light" }, "changing the theme sends only the theme");
-  assert.equal(reloadUser().websiteTheme, "light");
+  assert.equal((await reloadUser()).websiteTheme, "light");
   assert.equal(cookieJar.get("prismatica_theme"), "light");
 
   const css = require("postcss").parse(fs.readFileSync(path.join(root, "app/globals.css"), "utf8"));

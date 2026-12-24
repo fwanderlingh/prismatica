@@ -21,7 +21,7 @@ export default async function ProjectLayout({ children, params }: ProjectLayoutP
     redirect(`/sign-in?redirect=${encodeURIComponent(`/projects/${encodeURIComponent(projectId)}`)}`);
   }
 
-  if (!canAccessProjectRoute(projectId, userId)) {
+  if (!(await canAccessProjectRoute(projectId, userId))) {
     notFound();
   }
 

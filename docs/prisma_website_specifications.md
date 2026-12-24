@@ -25,7 +25,8 @@ Core runtime modules currently used by the app:
 
 ```text
 lib/serverStore.ts
-scripts/postgres-state-io.mjs
+lib/postgresState.ts
+lib/postgresQueries.mjs
 lib/postgresUsersSync.ts
 lib/serverAuth.ts
 lib/serverRoute.ts

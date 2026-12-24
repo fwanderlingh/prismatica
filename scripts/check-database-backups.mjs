@@ -52,7 +52,7 @@ try {
     for (const invoke of [
       () => store.getInfrastructureInfoForAdmin(id), () => store.getDatabaseBackupForAdmin(id),
       () => store.createDatabaseBackupForAdmin(id), () => store.downloadDatabaseBackupForAdmin(id, '../../etc/passwd')
-    ]) assert.throws(invoke, error => error.status === (id === 'unknown' ? 401 : 403));
+    ]) await assert.rejects(invoke, error => error.status === (id === 'unknown' ? 401 : 403));
   }
   assert.equal(fs.existsSync(backupRoot), false, 'authorization precedes backup filesystem access');
 

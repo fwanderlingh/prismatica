@@ -9,7 +9,7 @@ export async function GET(_request: Request, context: { params: Promise<{ backup
   try {
     const userId = await requireSessionUserId();
     const { backupId } = await context.params;
-    const file = downloadDatabaseBackupForAdmin(userId, backupId);
+    const file = await downloadDatabaseBackupForAdmin(userId, backupId);
     return new Response(Readable.toWeb(file.stream) as ReadableStream<Uint8Array>, { headers: {
       "Content-Type": "application/octet-stream",
       "Content-Length": String(file.sizeBytes),

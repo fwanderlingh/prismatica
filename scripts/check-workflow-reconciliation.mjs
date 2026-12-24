@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,8 +8,6 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
-const childProcess = require('node:child_process');
-const { execFileSync } = childProcess;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'prismatica-workflow-'));
 const originalResolve = Module._resolveFilename;
@@ -52,13 +51,13 @@ try {
   }
   source += `
 const __workflowCounts = { summary: 0, consensus: 0, draft: 0 };
-const __workflowOriginalRead = readState;
+const __workflowOriginalRead = readFileState;
 const __workflowOriginalWrite = writeState;
 const __workflowOriginalCreateId = createId;
 exports.__workflowTest = {
   resyncAllProjectWorkflowState, syncProjectWorkflowCounts, normalizeState,
-  useState(state) { readState = () => state; writeState = () => {}; },
-  restoreIo() { readState = __workflowOriginalRead; writeState = __workflowOriginalWrite; },
+  useState(state) { readFileState = () => state; writeState = async () => {}; },
+  restoreIo() { readFileState = __workflowOriginalRead; writeState = __workflowOriginalWrite; },
   resetIds() { let next = 0; createId = prefix => prefix + '-workflow-parity-' + (++next); },
   restoreIds() { createId = __workflowOriginalCreateId; },
   resetCounts() { for (const key of Object.keys(__workflowCounts)) __workflowCounts[key] = 0; },
@@ -74,6 +73,8 @@ exports.__workflowTest = {
     static now() { return now; }
   };
   const store = require(storePath);
+  const postgresState = require(path.join(out, 'lib/postgresState.js'));
+  const originalPostgresIo = postgresState.runPostgresStateIo;
   const internals = store.__workflowTest;
   const seeds = require(path.join(out, 'lib/prismaData.js'));
   const stamp = () => new Date(now - 86_400_000).toISOString();
@@ -151,36 +152,36 @@ exports.__workflowTest = {
     reportId, templateId, studyId, values: { outcome: value }
   });
   const vote = (userId, decisionValue = 'include') => store.addScreeningDecisionForUser(userId, { projectId, studyId, decisionValue });
-  function test(name, run) {
-    try { run(); passed += 1; }
+  async function test(name, run) {
+    try { await run(); passed += 1; }
     catch (error) { failures.push({ name, error }); console.error(`FAIL ${name}: ${error.message.slice(0, 1800)}`); }
   }
 
-  test('screening votes create a report only at the threshold; undo and reopen reverse an unused report', () => {
+  await test('screening votes create a report only at the threshold; undo and reopen reverse an unused report', async () => {
     const state = use(fixture(1, false));
-    vote(owner);
+    await vote(owner);
     assert.equal(state.studies[0].stage, 'title_abstract');
     assert.equal(state.reports.length, 0);
-    vote(peer);
+    await vote(peer);
     assert.equal(state.studies[0].stage, 'full_text');
     assert.equal(state.reports.length, 1);
-    store.undoScreeningDecisionForUser(peer, { projectId, studyId });
+    await store.undoScreeningDecisionForUser(peer, { projectId, studyId });
     assert.equal(state.studies[0].stage, 'title_abstract');
     assert.equal(state.reports.length, 0);
-    vote(peer);
+    await vote(peer);
     const createdReport = state.reports[0].id;
-    store.reopenTitleAbstractDecisionForUser(owner, projectId, studyId);
+    await store.reopenTitleAbstractDecisionForUser(owner, projectId, studyId);
     assert.equal(state.studies[0].stage, 'title_abstract');
     assert.ok(!state.reports.some(report => report.id === createdReport));
   });
 
-  test('screening reopen retains an imported PDF and unchanged reconciliation adds no audit events', () => {
+  await test('screening reopen retains an imported PDF and unchanged reconciliation adds no audit events', async () => {
     const state = use(fixture(1, false));
     state.studies[0].pdfUrl = 'https://example.test/imported.pdf';
-    vote(owner);
-    vote(peer);
+    await vote(owner);
+    await vote(peer);
     const importedReport = structuredClone(state.reports[0]);
-    store.reopenTitleAbstractDecisionForUser(peer, projectId, studyId);
+    await store.reopenTitleAbstractDecisionForUser(peer, projectId, studyId);
     assert.equal(state.studies[0].stage, 'title_abstract');
     assert.equal(state.reports[0].id, importedReport.id);
     assert.equal(state.reports[0].sourcePdfUrl, importedReport.sourcePdfUrl);
@@ -190,60 +191,60 @@ exports.__workflowTest = {
     assert.deepEqual(state, before, 'retained imported PDFs must not append repeated return-to-screening events or change summary timestamps');
   });
 
-  test('full-text reopening clears consensus and returns extraction to full-text without deleting submissions', () => {
+  await test('full-text reopening clears consensus and returns extraction to full-text without deleting submissions', async () => {
     const state = use(fixture());
     reconcile(state);
     assert.equal(state.extractionConsensus[0].status, 'finalized');
     internals.resetCounts();
-    store.reopenFullTextDecisionForUser(peer, projectId, reportId);
+    await store.reopenFullTextDecisionForUser(peer, projectId, reportId);
     assert.equal(state.studies[0].stage, 'full_text');
     assert.equal(state.extractionConsensus.length, 0);
     assert.equal(state.extractionResponses.length, 2);
     assert.equal(state.reports[0].id, reportId);
     assert.equal(internals.counts().summary, 1);
-    store.updateReportForUser(peer, projectId, reportId, { decisionValue: 'include' });
+    await store.updateReportForUser(peer, projectId, reportId, { decisionValue: 'include' });
     assert.equal(state.studies[0].stage, 'extraction');
     assert.equal(state.extractionConsensus[0].status, 'finalized');
-    store.updateReportForUser(peer, projectId, reportId, { decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
+    await store.updateReportForUser(peer, projectId, reportId, { decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
     assert.equal(state.studies[0].stage, 'full_text');
     assert.equal(state.extractionConsensus.length, 0, 'leaving extraction also cleans stale finalized consensus');
   });
 
-  test('extraction submission and reopen each synchronize once and calculate one draft', () => {
+  await test('extraction submission and reopen each synchronize once and calculate one draft', async () => {
     const state = fixture();
     state.extractionResponses.pop();
     use(state);
-    submit(peer, 'Improved');
+    await submit(peer, 'Improved');
     assert.equal(state.extractionConsensus[0].status, 'finalized');
     assert.equal(state.projects[0].stage, 'complete');
     counts({ summary: 1, consensus: 1, draft: 1 }, 'only the affected report computes a draft; the summary does not');
     internals.resetCounts();
-    store.reopenExtractionResponseForUser(peer, projectId, reportId);
+    await store.reopenExtractionResponseForUser(peer, projectId, reportId);
     assert.equal(state.extractionConsensus.length, 0);
     assert.equal(state.projects[0].stage, 'extraction');
     counts({ summary: 1, consensus: 1, draft: 1 }, 'only the reopened report computes a draft; the summary does not');
   });
 
-  test('resubmitting one extraction among ten completed reports only recalculates the affected report', () => {
+  await test('resubmitting one extraction among ten completed reports only recalculates the affected report', async () => {
     const state = use(fixture(10));
     reconcile(state);
     const otherConsensus = structuredClone(state.extractionConsensus.filter(consensus => consensus.reportId !== reportId));
     now += 1000;
     internals.resetCounts();
-    submit(peer, 'Improved');
+    await submit(peer, 'Improved');
     assert.equal(state.projects[0].stage, 'complete');
     assert.deepEqual(state.extractionConsensus.filter(consensus => consensus.reportId !== reportId), otherConsensus);
     counts({ summary: 1, consensus: 1, draft: 1 });
   });
 
-  test('discrepancy arbitration calculates one draft and resubmission invalidates it even with an unchanged fingerprint', () => {
+  await test('discrepancy arbitration calculates one draft and resubmission invalidates it even with an unchanged fingerprint', async () => {
     const state = use(fixture());
     state.extractionResponses[1].values.outcome = 'No improvement';
     reconcile(state);
     assert.equal(state.extractionConsensus[0].status, 'pending');
-    assert.throws(() => store.saveExtractionConsensusForUser(owner, projectId, { reportId, templateId }), /arbitration/i);
+    await assert.rejects(() => store.saveExtractionConsensusForUser(owner, projectId, { reportId, templateId }), /arbitration/i);
     internals.resetCounts();
-    store.saveExtractionConsensusForUser(owner, projectId, { reportId, templateId, resolvedValues: { outcome: 'Arbitrated' } });
+    await store.saveExtractionConsensusForUser(owner, projectId, { reportId, templateId, resolvedValues: { outcome: 'Arbitrated' } });
     assert.equal(state.extractionConsensus[0].status, 'finalized');
     assert.equal(state.extractionConsensus[0].resolvedValues.outcome, 'Arbitrated');
     assert.equal(state.projects[0].stage, 'complete');
@@ -252,7 +253,7 @@ exports.__workflowTest = {
     const consensusId = state.extractionConsensus[0].id;
     now += 1000;
     internals.resetCounts();
-    submit(peer, 'No improvement');
+    await submit(peer, 'No improvement');
     assert.equal(state.extractionConsensus[0].sourceFingerprint, fingerprint, 'the values and response IDs did not change');
     assert.equal(state.extractionConsensus[0].id, consensusId);
     assert.equal(state.extractionConsensus[0].status, 'pending', 'a newer submission invalidates previous arbitration');
@@ -261,7 +262,7 @@ exports.__workflowTest = {
     counts({ summary: 1, consensus: 1, draft: 1 });
   });
 
-  test('unchanged workflow reconciliation preserves IDs, timestamps, consensus and events', () => {
+  await test('unchanged workflow reconciliation preserves IDs, timestamps, consensus and events', () => {
     const state = use(fixture(3));
     reconcile(state);
     const before = structuredClone(state);
@@ -270,7 +271,7 @@ exports.__workflowTest = {
     assert.deepEqual(state, before);
   });
 
-  test('normalization retains valid system-finalized consensus', () => {
+  await test('normalization retains valid system-finalized consensus', () => {
     const state = use(fixture());
     reconcile(state);
     assert.equal(state.extractionConsensus[0].finalizedByUserId, 'system');
@@ -278,10 +279,10 @@ exports.__workflowTest = {
     assert.deepEqual(normalized.extractionConsensus, state.extractionConsensus);
   });
 
-  test('screening threshold changes reverse an unused report and recreate it when satisfied', () => {
+  await test('screening threshold changes reverse an unused report and recreate it when satisfied', async () => {
     const state = use(fixture(1, false));
-    vote(owner);
-    vote(peer);
+    await vote(owner);
+    await vote(peer);
     state.projects[0].abstractRequiredVotes = 3;
     reconcile(state);
     assert.equal(state.studies[0].stage, 'title_abstract');
@@ -292,7 +293,7 @@ exports.__workflowTest = {
     assert.equal(state.reports.length, 1);
   });
 
-  test('full-text and extraction thresholds clean stale consensus and recompute completion', () => {
+  await test('full-text and extraction thresholds clean stale consensus and recompute completion', () => {
     const state = use(fixture());
     reconcile(state);
     state.projects[0].fullTextRequiredVotes = 3;
@@ -312,7 +313,7 @@ exports.__workflowTest = {
     assert.equal(state.projects[0].stage, 'complete');
   });
 
-  test('inactive templates remove consensus without removing reviewer responses', () => {
+  await test('inactive templates remove consensus without removing reviewer responses', () => {
     const state = use(fixture());
     reconcile(state);
     state.extractionTemplates[0].isActive = false;
@@ -324,18 +325,18 @@ exports.__workflowTest = {
     counts({ summary: 1, consensus: 0, draft: 0 });
   });
 
-  test('compatible template edits retain submissions; schema edits clear submissions, consensus and extraction checkouts', () => {
+  await test('compatible template edits retain submissions; schema edits clear submissions, consensus and extraction checkouts', async () => {
     const state = use(fixture());
     reconcile(state);
     const originalResponses = structuredClone(state.extractionResponses);
-    store.saveExtractionTemplateForUser(owner, projectId, { title: 'Renamed template', fields: state.extractionTemplates[0].fields });
+    await store.saveExtractionTemplateForUser(owner, projectId, { title: 'Renamed template', fields: state.extractionTemplates[0].fields });
     assert.deepEqual(state.extractionResponses, originalResponses);
     assert.equal(state.extractionConsensus[0].status, 'finalized');
     state.screeningCheckouts.push({
       projectId, studyId, reportId, templateId, userId: owner, stage: 'extraction',
       checkedOutAt: new Date().toISOString(), expiresAt: new Date(now + 60_000).toISOString()
     });
-    store.saveExtractionTemplateForUser(owner, projectId, {
+    await store.saveExtractionTemplateForUser(owner, projectId, {
       title: 'Changed schema', fields: [{ id: 'population', title: 'Population', type: 'multiline_text', options: [] }]
     });
     assert.equal(state.extractionResponses.length, 0);
@@ -344,7 +345,7 @@ exports.__workflowTest = {
     assert.equal(state.projects[0].stage, 'extraction', 'schema reset must refresh the project summary before saving');
   });
 
-  test('project summary calculation does not mutate consensus', () => {
+  await test('project summary calculation does not mutate consensus', () => {
     const state = use(fixture());
     reconcile(state);
     const consensus = structuredClone(state.extractionConsensus);
@@ -357,7 +358,7 @@ exports.__workflowTest = {
   });
 
   for (const size of [1, 10, 100]) {
-    test(`${size} completed reports rebuild with one summary and one consensus synchronization/draft per report`, () => {
+    await test(`${size} completed reports rebuild with one summary and one consensus synchronization/draft per report`, () => {
       const state = use(fixture(size));
       reconcile(state);
       assert.equal(state.extractionConsensus.length, size);
@@ -366,7 +367,7 @@ exports.__workflowTest = {
     });
   }
 
-  test('multi-report CSV exports current finalized values including manual arbitration and quoted text', () => {
+  await test('multi-report CSV exports current finalized values including manual arbitration and quoted text', async () => {
     const state = use(fixture(3));
     for (const [index, study] of state.studies.entries()) {
       study.title = `Study ${String.fromCharCode(65 + index)}`;
@@ -383,12 +384,12 @@ exports.__workflowTest = {
     }
     reconcile(state);
     assert.equal(state.extractionConsensus.find(consensus => consensus.reportId === 'report-1').status, 'pending');
-    store.saveExtractionConsensusForUser(owner, projectId, {
+    await store.saveExtractionConsensusForUser(owner, projectId, {
       reportId: 'report-1', templateId, resolvedValues: { outcome: 'Arbitrated, "final"\nNew line' }
     });
     const before = structuredClone(state.extractionConsensus);
     internals.resetCounts();
-    const exported = store.getConsensusExtractionCsvForUser(owner, projectId);
+    const exported = await store.getConsensusExtractionCsvForUser(owner, projectId);
     assert.equal(exported.exportedRows, 3);
     assert.equal(exported.unresolvedReports, 0);
     assert.equal(exported.fileName, `workflow-fixture-consensus-extraction-${new Date().toISOString().slice(0, 10)}.csv`);
@@ -402,12 +403,12 @@ exports.__workflowTest = {
     counts({ summary: 0, consensus: 0, draft: 3 }, 'each included report is evaluated once during export');
   });
 
-  test('CSV omits reopened or stale reports and refuses export when no current finalized consensus remains', () => {
+  await test('CSV omits reopened or stale reports and refuses export when no current finalized consensus remains', async () => {
     const state = use(fixture(3));
     reconcile(state);
     const oldConsensus = structuredClone(state.extractionConsensus.find(consensus => consensus.reportId === reportId));
-    store.reopenExtractionResponseForUser(peer, projectId, reportId);
-    let exported = store.getConsensusExtractionCsvForUser(owner, projectId);
+    await store.reopenExtractionResponseForUser(peer, projectId, reportId);
+    let exported = await store.getConsensusExtractionCsvForUser(owner, projectId);
     assert.equal(exported.exportedRows, 2);
     assert.equal(exported.unresolvedReports, 1);
     assert.ok(!exported.csv.includes('study-0,report-0,'), 'a reopened report lacks the required submitted responses');
@@ -415,7 +416,7 @@ exports.__workflowTest = {
     assert.ok(exported.csv.includes('study-2,report-2,'));
 
     now += 1000;
-    submit(peer, 'Improved');
+    await submit(peer, 'Improved');
     assert.equal(state.extractionConsensus.find(consensus => consensus.reportId === reportId).sourceFingerprint, oldConsensus.sourceFingerprint);
     // Model a stale stored finalization after resubmission: the exporter must
     // check submission time even when response IDs and values are unchanged.
@@ -423,19 +424,19 @@ exports.__workflowTest = {
       ...state.extractionConsensus.filter(consensus => consensus.reportId !== reportId),
       oldConsensus
     ];
-    exported = store.getConsensusExtractionCsvForUser(owner, projectId);
+    exported = await store.getConsensusExtractionCsvForUser(owner, projectId);
     assert.equal(exported.exportedRows, 2);
     assert.equal(exported.unresolvedReports, 1);
     assert.ok(!exported.csv.includes('study-0,report-0,'), 'older finalized consensus cannot export a newer resubmission');
 
     state.extractionConsensus = [oldConsensus];
     const eventsBeforeRejectedExport = structuredClone(state.events);
-    assert.throws(() => store.getConsensusExtractionCsvForUser(owner, projectId), error =>
+    await assert.rejects(() => store.getConsensusExtractionCsvForUser(owner, projectId), error =>
       error.status === 400 && /No consensus extraction records are exportable yet/.test(error.message));
     assert.deepEqual(state.events, eventsBeforeRejectedExport, 'rejected exports do not append a successful-export audit event');
   });
 
-  test('JSON and PostgreSQL reads/writes preserve identical submission, arbitration, policy and template outcomes', () => {
+  await test('JSON and PostgreSQL reads/writes preserve identical submission, arbitration, policy and template outcomes', async () => {
     const plain = value => JSON.parse(JSON.stringify(value));
     const workflow = state => plain(Object.fromEntries([
       'projects', 'studies', 'reports', 'decisions', 'extractionTemplates',
@@ -527,22 +528,21 @@ exports.__workflowTest = {
         let databaseState = plain(initialState);
         let databaseRevision = 1;
         const bridgeOperations = [];
-        childProcess.execFileSync = backend === 'postgres'
-          ? (_command, args, options) => {
-              const action = args[1];
+        postgresState.runPostgresStateIo = backend === 'postgres'
+          ? async (action, payload) => {
               bridgeOperations.push(action);
-              if (action === 'read') return JSON.stringify({ ...databaseState, __storageRevision: String(databaseRevision) });
-              if (action === 'read-workspace-state') return JSON.stringify({ ready: true, state: databaseState });
-              if (action === 'read-screening-state') return JSON.stringify({
+              if (action === 'read') return plain({ ...databaseState, __storageRevision: String(databaseRevision) });
+              if (action === 'read-workspace-state') return plain({ ready: true, state: databaseState });
+              if (action === 'read-screening-state') return plain({
                 state: { ...databaseState, __storageRevision: String(databaseRevision) }, revision: String(databaseRevision)
               });
               if (action === 'write') {
-                databaseState = JSON.parse(options.input);
+                databaseState = plain(payload);
                 databaseRevision += 1;
-                return JSON.stringify({ updated: true });
+                return { updated: true };
               }
               if (action === 'write-screening-patch') {
-                const mutation = JSON.parse(options.input);
+                const mutation = plain(payload);
                 assert.equal(mutation.revision, String(databaseRevision));
                 if (mutation.project) databaseState.projects = databaseState.projects.map(project => project.id === mutation.projectId ? mutation.project : project);
                 for (const [key, changes] of Object.entries(mutation.changes)) {
@@ -561,23 +561,23 @@ exports.__workflowTest = {
                 ];
                 for (const event of mutation.events) databaseState.events.unshift(event);
                 databaseRevision += 1;
-                return JSON.stringify({ updated: true });
+                return { updated: true };
               }
               throw new Error(`Unexpected parity bridge operation: ${action}`);
             }
-          : execFileSync;
+          : originalPostgresIo;
         fs.writeFileSync(dataFile, JSON.stringify(initialState));
         const saved = () => backend === 'postgres' ? plain(databaseState) : JSON.parse(fs.readFileSync(dataFile, 'utf8'));
         const snapshots = [];
         for (const action of actions) {
           now += 1000;
-          const payload = action.run();
+          const payload = await action.run();
           const persisted = saved();
           action.check(persisted);
           snapshots.push({ name: action.name, persisted: workflow(persisted), payload: workflow(payload) });
           // Keep read-time repair enabled during this first batching phase. It
           // must leave each covered write's workflow unchanged on the next read.
-          const reloaded = store.getAppStateForUser(owner);
+          const reloaded = await store.getAppStateForUser(owner);
           assert.deepEqual(workflow(saved()), workflow(persisted), `${backend}: ${action.name} does not need subsequent read-time workflow repair`);
           assert.deepEqual(workflow(reloaded), workflow(payload), `${backend}: ${action.name} returns the same workflow after reload`);
         }
@@ -590,7 +590,7 @@ exports.__workflowTest = {
       }
       assert.deepEqual(results[1], results[0], 'JSON and PostgreSQL persist and return identical workflow arrays and project summaries');
     } finally {
-      childProcess.execFileSync = execFileSync;
+      postgresState.runPostgresStateIo = originalPostgresIo;
       internals.restoreIo();
       internals.restoreIds();
       process.env.PRISMATICA_STORAGE_MODE = previousMode;
@@ -604,7 +604,7 @@ exports.__workflowTest = {
     status: 'committed', records, parserWarnings: 0, uploadedBy: users[0].name, uploadedByUserId: owner, uploadedAt: stamp()
   });
 
-  test('legacy imports materialize once and subsequent normalization preserves IDs, timestamps and history', () => {
+  await test('legacy imports materialize once and subsequent normalization preserves IDs, timestamps and history', () => {
     const legacy = fixture(0, false);
     legacy.imports.push(importBatch(2));
     const materialized = internals.normalizeState(legacy, true);
@@ -615,12 +615,12 @@ exports.__workflowTest = {
     assert.deepEqual(internals.normalizeState(materialized, true), before);
   });
 
-  test('import deletion followed by normalization cleans removed reports and responses and remains stable', () => {
+  await test('import deletion followed by normalization cleans removed reports and responses and remains stable', async () => {
     const state = use(fixture());
     state.imports.push(importBatch());
     state.studies[0].importBatchId = 'legacy-import';
     reconcile(state);
-    store.deleteImportBatchForUser(owner, projectId, 'legacy-import');
+    await store.deleteImportBatchForUser(owner, projectId, 'legacy-import');
     assert.equal(state.studies.length, 0);
     assert.equal(state.reports.length, 0);
     const repaired = internals.normalizeState(state, true);
@@ -643,7 +643,6 @@ exports.__workflowTest = {
 } finally {
   globalThis.Date = originalDate;
   Module._resolveFilename = originalResolve;
-  childProcess.execFileSync = execFileSync;
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);
   fs.rmSync(temp, { recursive: true, force: true });

@@ -8,7 +8,7 @@ export async function POST(request: Request) {
     // Do not retain bearer tokens in rate-limit identifiers.
     enforceAuthRateLimit(request, "email-confirm", "account-links");
     if (body.purpose !== "verification" && body.purpose !== "password-reset") throw new ApiError("Invalid email request.");
-    const userId = completeAccountEmail(body.purpose, String(body.token ?? ""), String(body.password ?? ""));
+    const userId = await completeAccountEmail(body.purpose, String(body.token ?? ""), String(body.password ?? ""));
     await syncUserByIdToPostgres(userId);
     return jsonOk({ message: body.purpose === "verification" ? "Email confirmed. You can now sign in." : "Password updated. Sign in with your new password." });
   } catch (error) {

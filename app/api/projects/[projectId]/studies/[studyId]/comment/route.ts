@@ -9,7 +9,7 @@ export async function PATCH(
     const userId = await requireSessionUserId();
     const { projectId, studyId } = await context.params;
     const body = await readJsonBody(request);
-    return jsonOk(updateStudyCommentForUser(userId, projectId, studyId, { comment: body?.comment as string }));
+    return jsonOk(await updateStudyCommentForUser(userId, projectId, studyId, { comment: body?.comment as string }));
   } catch (error) {
     return jsonError(error);
   }

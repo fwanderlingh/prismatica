@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { copyPostgresQueries } from './postgres-test-helpers.mjs';
 import { execFileSync } from 'node:child_process';
 import { scryptSync } from 'node:crypto';
 import fs from 'node:fs';
@@ -17,6 +18,7 @@ let client;
 let pgCtl;
 let started = false;
 
+let postgresState;
 try {
   const out = path.join(temp, 'out');
   const config = path.join(temp, 'tsconfig.json');
@@ -29,6 +31,7 @@ try {
     files: [path.join(root, 'lib/serverStore.ts')]
   }));
   execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
+  copyPostgresQueries(out);
   Module._resolveFilename = function (request, parent, ...args) {
     if (request.startsWith('@/')) request = path.join(out, request.slice(2));
     return originalResolve.call(this, request, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, 'node_modules')] }, ...args);
@@ -72,21 +75,21 @@ try {
     users: [admin, reviewer], projects: [project, { ...project, id: 'private', memberIds: [] }],
     studies: [{ ...seeds.screeningStudies[0], id: 'study', projectId: project.id }]
   };
-  const script = path.join(root, 'scripts/postgres-state-io.mjs');
-  execFileSync(process.execPath, [script, 'write'], { input: JSON.stringify(fixture) });
+  postgresState = require(path.join(out, 'lib/postgresState.js'));
   const store = require(path.join(out, 'lib/serverStore.js'));
+  await client.query("ALTER DATABASE postgres SET lock_timeout = '2s'");
+  assert.equal((await postgresState.runPostgresStateIo('write', fixture)).updated, true);
   const originalSession = { version: 'original', isAdmin: false };
-  assert.deepEqual(store.getUserSessionState(reviewer.id), originalSession);
+  assert.deepEqual(await store.getUserSessionState(reviewer.id), originalSession);
   const readUser = async (id = reviewer.id) => (await client.query(
     'SELECT xmin::text AS revision, * FROM app_users WHERE id = $1', [id]
   )).rows[0];
   assert.equal((await readUser()).website_palette, 'teal');
-  const staleSnapshot = JSON.parse(execFileSync(process.execPath, [script, 'read'], { encoding: 'utf8' }));
+  const staleSnapshot = await postgresState.runPostgresStateIo('read');
   await client.query("ALTER TABLE app_users ADD CONSTRAINT test_title CHECK (title <> 'Rejected')");
 
   // Hold unrelated tables unavailable throughout the edits. Any whole-state read,
   // rewrite or TRUNCATE will hit the short lock timeout, even on an empty table.
-  await client.query("ALTER DATABASE postgres SET lock_timeout = '2s'");
   await client.query(`
     BEGIN;
     LOCK TABLE auth_settings IN SHARE MODE;
@@ -101,7 +104,7 @@ try {
   `);
   const peer = await readUser(admin.id);
   const update = (patch) => store.updateCurrentUserForUser(reviewer.id, patch);
-  assert.deepEqual(store.getUserSessionState(reviewer.id), originalSession);
+  assert.deepEqual(await store.getUserSessionState(reviewer.id), originalSession);
   const theme = await update({ websiteTheme: 'dark' });
   assert.deepEqual(Object.keys(theme), ['currentUser']);
   assert.equal(theme.currentUser.websiteTheme, 'dark');
@@ -142,22 +145,23 @@ try {
   const changed = await readUser();
   assert.notEqual(changed.password_salt, passwordSalt);
   assert.deepEqual(await readUser(admin.id), peer, 'other users must retain their original row versions');
-  const session = store.getUserSessionState(reviewer.id);
+  const session = await store.getUserSessionState(reviewer.id);
   assert.ok(session.version && session.version !== reviewer.emailAuth.sessionVersion);
   assert.deepEqual(changed.email_auth, { sessionVersion: session.version, verifiedAt: reviewer.emailAuth.verifiedAt });
   await client.query('COMMIT');
 
   // Older workflow actions still replace the whole state. Their stale snapshots
   // must never roll back a direct account update.
-  const staleWrite = JSON.parse(execFileSync(process.execPath, [script, 'write'], {
-    encoding: 'utf8', input: JSON.stringify({ ...staleSnapshot, __expectedRevision: staleSnapshot.__storageRevision })
-  }));
+  const staleWrite = await postgresState.runPostgresStateIo('write', {
+    ...staleSnapshot, __expectedRevision: staleSnapshot.__storageRevision
+  });
   assert.equal(staleWrite.updated, false);
   assert.deepEqual(await readUser(), changed);
-  assert.throws(() => store.loginUser(reviewer.email, password), { status: 401 });
-  assert.deepEqual(store.loginUser(reviewer.email, newPassword).currentUser, currentUser);
+  await assert.rejects(() => store.loginUser(reviewer.email, password), { status: 401 });
+  assert.deepEqual((await store.loginUser(reviewer.email, newPassword)).currentUser, currentUser);
   console.log('PostgreSQL profile checks passed for preferences, profile edits, password rotation and isolated writes.');
 } finally {
+  await postgresState?.closePostgresStatePool();
   Module._resolveFilename = originalResolve;
   if (client) await client.end();
   if (started) execFileSync(pgCtl, ['-D', db, '-m', 'immediate', '-w', 'stop']);

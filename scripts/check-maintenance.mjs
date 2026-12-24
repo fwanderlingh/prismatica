@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { copyPostgresQueries } from './postgres-test-helpers.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,6 +20,7 @@ let databaseStarted = false;
 let bin;
 let database;
 
+let postgresState;
 try {
   const out = path.join(temp, 'out');
   const config = path.join(temp, 'tsconfig.json');
@@ -34,6 +36,7 @@ try {
       .map(file => path.join(root, file))
   }));
   execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
+  copyPostgresQueries(out);
   Module._resolveFilename = function (request, parent, ...args) {
     if (request.startsWith('@/')) request = path.join(out, request.slice(2));
     return originalResolve.call(this, request, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, 'node_modules')] }, ...args);
@@ -52,6 +55,7 @@ try {
     PRISMATICA_ADMIN_EMAIL: 'admin@example.test', PRISMATICA_ADMIN_PASSWORD: 'isolated-admin-password'
   });
 
+  postgresState = require(path.join(out, 'lib/postgresState.js'));
   const store = require(path.join(out, 'lib/serverStore.js'));
   const maintenance = require(path.join(out, 'lib/serverMaintenance.js'));
   const { formatMaintenanceEnd, maintenanceDateInput, parseMaintenanceDateInput } = require(path.join(out, 'lib/maintenance.js'));
@@ -63,8 +67,8 @@ try {
   const loginRoute = require(path.join(out, 'app/api/auth/login/route.js'));
   const authConfig = require(path.join(out, 'app/api/auth/config/route.js'));
 
-  store.getPublicAuthConfig();
-  store.getAppStateForUser('admin-root');
+  await store.getPublicAuthConfig();
+  await store.getAppStateForUser('admin-root');
   const state = JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, 'utf8'));
   const password = 'isolated-reviewer-password';
   const reviewer = {
@@ -168,7 +172,10 @@ try {
   assert.equal(cookieJar.size, 0, 'regular users receive no session during maintenance');
   response = await loginRoute.POST(request('/api/auth/login', { method: 'POST', body: { email: 'admin@example.test', password: process.env.PRISMATICA_ADMIN_PASSWORD } }));
   assert.equal(response.status, 200);
-  assert.ok(auth.getSessionUserFromToken(cookieJar.get('prismatica_session')).isAdmin, 'administrators can sign in during maintenance');
+  const signedIn = await response.json();
+  assert.deepEqual(Object.keys(signedIn), ['currentUser']);
+  assert.equal(signedIn.currentUser.isAdmin, true);
+  assert.ok((await auth.getSessionUserFromToken(cookieJar.get('prismatica_session'))).isAdmin, 'administrators can sign in during maintenance');
 
   const updated = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
   await maintenance.updateMaintenanceSettingsForAdmin('admin-root', { enabled: true, endsAt: updated });
@@ -212,6 +219,7 @@ try {
   assert.deepEqual(await maintenance.getMaintenanceSettings(), { enabled: false, endsAt: future });
   console.log('Maintenance checks passed: admin controls, date validation, signed sessions, public redirects, API blocking, same-origin protection, admin login, live status, date updates, manual stop, visitor rendering, and file/PostgreSQL persistence.');
 } finally {
+  await postgresState?.closePostgresStatePool();
   await globalThis.__prismaticaMaintenancePool?.end();
   delete globalThis.__prismaticaMaintenancePool;
   if (databaseStarted) execFileSync(path.join(bin, 'pg_ctl'), ['-D', database, '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });

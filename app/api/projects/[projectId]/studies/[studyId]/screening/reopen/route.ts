@@ -5,7 +5,7 @@ export async function POST(_request: Request, context: { params: Promise<{ proje
   try {
     const userId = await requireSessionUserId();
     const { projectId, studyId } = await context.params;
-    return jsonOk(reopenTitleAbstractDecisionForUser(userId, projectId, studyId));
+    return jsonOk(await reopenTitleAbstractDecisionForUser(userId, projectId, studyId));
   } catch (error) {
     return jsonError(error);
   }

@@ -17,7 +17,7 @@ export async function proxy(request: NextRequest) {
 
   if (!isMaintenanceExemptPath(pathname)) {
     const maintenance = await getMaintenanceSettings();
-    if (maintenance.enabled && !getSessionUserFromToken(request.cookies.get(sessionCookieName)?.value)?.isAdmin) {
+    if (maintenance.enabled && !(await getSessionUserFromToken(request.cookies.get(sessionCookieName)?.value))?.isAdmin) {
       const headers = { "Cache-Control": "no-store", "Retry-After": maintenanceRetryAfter(maintenance.endsAt) };
       if (pathname.startsWith("/api/")) {
         return NextResponse.json(

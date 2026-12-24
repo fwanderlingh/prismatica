@@ -43,19 +43,19 @@ export async function getMaintenanceSettings(): Promise<MaintenanceSettings> {
   }
 }
 
-function requireMaintenanceAdmin(userId: string) {
-  const user = getUserSessionState(userId);
+async function requireMaintenanceAdmin(userId: string) {
+  const user = await getUserSessionState(userId);
   if (!user) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
   if (!user.isAdmin) throw new ApiError("Only administrators can manage maintenance mode.", 403);
 }
 
 export async function getMaintenanceSettingsForAdmin(userId: string) {
-  requireMaintenanceAdmin(userId);
+  await requireMaintenanceAdmin(userId);
   return getMaintenanceSettings();
 }
 
 export async function updateMaintenanceSettingsForAdmin(userId: string, input: Record<string, unknown>) {
-  requireMaintenanceAdmin(userId);
+  await requireMaintenanceAdmin(userId);
   if (typeof input.enabled !== "boolean") throw new ApiError("Maintenance enabled must be true or false.");
   const previous = await getMaintenanceSettings();
   let endsAt = previous.endsAt;

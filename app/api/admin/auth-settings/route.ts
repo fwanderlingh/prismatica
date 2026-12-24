@@ -10,7 +10,7 @@ export async function PATCH(request: Request) {
       ...(typeof body.registrationEnabled === "boolean" ? { registrationEnabled: body.registrationEnabled } : {}),
       ...(typeof body.transactionalEmailEnabled === "boolean" ? { transactionalEmailEnabled: body.transactionalEmailEnabled } : {})
     };
-    const payload = updateAuthSettingsForUser(adminUserId, settings);
+    const payload = await updateAuthSettingsForUser(adminUserId, settings);
     await syncAuthSettingsToPostgres();
     return jsonOk(payload);
   } catch (error) {
@@ -20,7 +20,7 @@ export async function PATCH(request: Request) {
 
 export async function GET() {
   try {
-    return jsonOk(getEmailStatusForAdmin(await requireSessionUserId()));
+    return jsonOk(await getEmailStatusForAdmin(await requireSessionUserId()));
   } catch (error) {
     return jsonError(error);
   }

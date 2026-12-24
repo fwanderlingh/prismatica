@@ -1,24 +1,25 @@
+import { copyPostgresQueries } from "./postgres-test-helpers.mjs";
+import { writeImportBatchMutation } from "../lib/postgresQueries.mjs";
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
-const childProcess = require('node:child_process');
 const Module = require('node:module');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'prismatica-import-concurrency-'));
 const originalResolve = Module._resolveFilename;
-const originalExec = childProcess.execFileSync;
 const originalEnv = { ...process.env };
 let remotePdf;
 let originalFetchPublicPdf;
 let databaseBin;
 let databaseStarted = false;
+let postgresState;
 
 try {
   const out = path.join(temp, 'out');
@@ -32,7 +33,8 @@ try {
     },
     files: [path.join(root, 'lib/serverStore.ts')]
   }));
-  originalExec(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
+  execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
+  copyPostgresQueries(out);
   Module._resolveFilename = function (request, parent, ...args) {
     if (request.startsWith('@/')) request = path.join(out, request.slice(2));
     return originalResolve.call(this, request, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, 'node_modules')] }, ...args);
@@ -43,6 +45,8 @@ try {
   process.env.PRISMATICA_OBJECT_STORAGE_PROVIDER = 'local';
   process.env.PRISMATICA_ADMIN_EMAIL = 'import-admin@example.test';
   process.env.PRISMATICA_ADMIN_PASSWORD = 'isolated-import-admin-password';
+  postgresState = require(path.join(out, 'lib/postgresState.js'));
+  const { runPostgresStateIo } = postgresState;
   const store = require(path.join(out, 'lib/serverStore.js'));
   const { getConfirmedDuplicateStudyIds } = require(path.join(out, 'lib/workflowSelectors.js'));
   remotePdf = require(path.join(out, 'lib/remotePdf.js'));
@@ -81,7 +85,7 @@ try {
     stages.push(step.label);
     await Promise.resolve();
     if (step.label === 'Saving import') {
-      resetPassword = store.adminResetPasswordForUser(admin.id, reviewer.id).temporaryPassword;
+      resetPassword = (await store.adminResetPasswordForUser(admin.id, reviewer.id)).temporaryPassword;
       const concurrent = read();
       latestUser = structuredClone(concurrent.users.find(user => user.id === reviewer.id));
       concurrent.authSettings.registrationEnabled = false;
@@ -101,8 +105,8 @@ try {
   let persisted = read();
   assert.deepEqual(persisted.users.find(user => user.id === reviewer.id), latestUser, 'an import must preserve the concurrent password reset and session revocation');
   assert.notEqual(latestUser.emailAuth.sessionVersion, 'old-session');
-  assert.throws(() => store.loginUser(reviewer.email, password), /incorrect/i, 'the old password remains invalid');
-  assert.equal(store.loginUser(reviewer.email, resetPassword).currentUser.id, reviewer.id);
+  await assert.rejects(store.loginUser(reviewer.email, password), /incorrect/i, 'the old password remains invalid');
+  assert.equal((await store.loginUser(reviewer.email, resetPassword)).currentUser.id, reviewer.id);
   assert.equal(persisted.authSettings.registrationEnabled, false);
   assert.equal(persisted.reviewSettings.auditHistoryLimit, 37);
   assert.equal(persisted.projects.find(item => item.id === project.id).title, 'Concurrent review edit');
@@ -130,7 +134,7 @@ try {
     await store.createImportBatchForUser(reviewer.id, project.id, input('second.bib', citation('second', 'Duplicate record', 'doi={10.1000/shared}')));
     const candidate = read().dedupCandidates[0];
     assert.ok(candidate, 'the completed concurrent import creates a duplicate candidate');
-    store.updateDedupCandidateForUser(admin.id, candidate.id, 'rejected');
+    await store.updateDedupCandidateForUser(admin.id, candidate.id, 'rejected');
     releaseFirst();
     await first;
     persisted = read();
@@ -155,11 +159,11 @@ try {
     assert.equal(first.dedupCandidates.length, 1);
     const pair = first.dedupCandidates[0];
     const excludedId = status === 'rejected' ? undefined : pair.recordA.id;
-    store.updateDedupCandidateForUser(admin.id, pair.id, status, excludedId);
+    await store.updateDedupCandidateForUser(admin.id, pair.id, status, excludedId);
 
     const unrelated = Array.from({ length: 1199 }, (_, i) => citation(`other${i}`, `Unrelated topic${i}`));
     await store.createImportBatchForUser(reviewer.id, project.id, input('unrelated.bib', unrelated.join('\n')));
-    const reloaded = store.getAppStateForUser(reviewer.id);
+    const reloaded = await store.getAppStateForUser(reviewer.id);
     assert.equal(reloaded.studies.length, 1201);
     const retained = reloaded.dedupCandidates.find(candidate => candidate.id === pair.id);
     assert.ok(retained, `the ${status} pair survives a large import and reload`);
@@ -169,9 +173,9 @@ try {
     assert.deepEqual(getConfirmedDuplicateStudyIds(reloaded.dedupCandidates), new Set(excludedId ? [excludedId] : []));
     if (excludedId) {
       const target = { projectId: project.id, studyId: excludedId };
-      const checkout = store.updateScreeningCheckoutForUser(reviewer.id, { ...target, action: 'acquire', checkoutId: 'excluded' });
+      const checkout = await store.updateScreeningCheckoutForUser(reviewer.id, { ...target, action: 'acquire', checkoutId: 'excluded' });
       assert.match(checkout.message, /excluded as a duplicate/);
-      assert.throws(() => store.addScreeningDecisionForUser(reviewer.id, { ...target, decisionValue: 'include' }), /excluded as a duplicate/);
+      await assert.rejects(store.addScreeningDecisionForUser(reviewer.id, { ...target, decisionValue: 'include' }), /excluded as a duplicate/);
     }
   }
 
@@ -186,29 +190,29 @@ try {
     ].join('\n')));
     const [pair] = first.dedupCandidates;
     const { recordA, recordB } = pair;
-    const reloadPair = () => store.getAppStateForUser(reviewer.id).dedupCandidates.find(candidate => candidate.id === pair.id);
-    store.updateDedupCandidateForUser(admin.id, pair.id, 'confirmed', recordA.id);
+    const reloadPair = async () => (await store.getAppStateForUser(reviewer.id)).dedupCandidates.find(candidate => candidate.id === pair.id);
+    await store.updateDedupCandidateForUser(admin.id, pair.id, 'confirmed', recordA.id);
     const title = 'Revised citation about bridge engineering';
-    store.updateImportStudyForUser(reviewer.id, project.id, recordA.importBatchId, recordA.id, {
+    await store.updateImportStudyForUser(reviewer.id, project.id, recordA.importBatchId, recordA.id, {
       title, authors: ['Jones'], year: 1990
     });
-    const edited = reloadPair();
+    const edited = await reloadPair();
     assert.equal(edited.status, 'confirmed');
     assert.equal(edited.excludedStudyId, recordA.id);
     assert.equal(edited.recordA.title, title, 'retained pairs reflect the edited citation');
     assert.ok(edited.score < 0.82, 'the edited pair would no longer be discovered');
 
-    store.updateDedupCandidateForUser(admin.id, pair.id, 'pending');
+    await store.updateDedupCandidateForUser(admin.id, pair.id, 'pending');
     await store.createImportBatchForUser(reviewer.id, project.id, input('recalculate.bib'));
-    const reopened = reloadPair();
+    const reopened = await reloadPair();
     assert.equal(reopened.status, 'pending', 'an explicit undo stays available for review after recalculation');
     assert.equal(reopened.excludedStudyId, undefined);
     assert.equal(reopened.resolvedByUserId, undefined);
-    store.updateDedupCandidateForUser(reviewer.id, pair.id, 'confirmed', recordA.id);
-    assert.equal(reloadPair().resolvedByUserId, reviewer.id);
-    store.deleteImportStudyForUser(reviewer.id, project.id, recordB.importBatchId, recordB.id);
-    assert.equal(reloadPair(), undefined, 'deleting one citation removes its resolved pair');
-    const remaining = store.getAppStateForUser(reviewer.id);
+    await store.updateDedupCandidateForUser(reviewer.id, pair.id, 'confirmed', recordA.id);
+    assert.equal((await reloadPair()).resolvedByUserId, reviewer.id);
+    await store.deleteImportStudyForUser(reviewer.id, project.id, recordB.importBatchId, recordB.id);
+    assert.equal(await reloadPair(), undefined, 'deleting one citation removes its resolved pair');
+    const remaining = await store.getAppStateForUser(reviewer.id);
     assert.ok(remaining.studies.some(study => study.id === recordA.id));
     assert.ok(!getConfirmedDuplicateStudyIds(remaining.dedupCandidates).has(recordA.id));
   }
@@ -217,7 +221,7 @@ try {
 
   for (const mutation of ['project deleted', 'membership removed', 'user deleted']) {
     reset();
-    await assert.rejects(store.createImportBatchForUser(reviewer.id, project.id, input('revoked.bib'), step => {
+    await assert.rejects(store.createImportBatchForUser(reviewer.id, project.id, input('revoked.bib'), async step => {
       if (step.label !== 'Saving import') return;
       const concurrent = read();
       if (mutation === 'project deleted') concurrent.projects = [];
@@ -237,8 +241,8 @@ try {
   const pdf = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n');
   remotePdf.fetchPublicPdf = async () => ({ buffer: pdf, contentDisposition: '' });
   const pdfPayload = await store.createImportBatchForUser(reviewer.id, project.id,
-    input('linked.bib', citation('linked', 'Linked PDF citation', 'pdf={https://example.test/linked.pdf}')), step => {
-      if (step.label === 'Saving import') store.adminResetPasswordForUser(admin.id, reviewer.id);
+    input('linked.bib', citation('linked', 'Linked PDF citation', 'pdf={https://example.test/linked.pdf}')), async step => {
+      if (step.label === 'Saving import') await store.adminResetPasswordForUser(admin.id, reviewer.id);
     });
   persisted = read();
   const batch = persisted.imports.find(item => item.filename === 'linked.bib');
@@ -258,13 +262,11 @@ try {
   let mutationAttempts = 0;
   let savedMutation;
   const operations = [];
-  childProcess.execFileSync = (_file, args, options) => {
-    const action = args[1];
+  postgresState.runPostgresStateIo = async (action, mutation) => {
     operations.push(action);
-    if (action === 'read') return JSON.stringify(dbState);
-    if (action === 'read-import-state') return JSON.stringify({ state: dbState, revision: String(revision) });
+    if (action === 'read') return structuredClone(dbState);
+    if (action === 'read-import-state') return { state: structuredClone(dbState), revision: String(revision) };
     if (action === 'write-import-batch') {
-      const mutation = JSON.parse(options.input);
       assert.ok(!('users' in mutation));
       assert.ok(!('authSettings' in mutation));
       assert.ok(!('reviewSettings' in mutation));
@@ -277,7 +279,7 @@ try {
         });
         dbState.projects[0].recordsTotal = 1;
         revision += 1;
-        return JSON.stringify({ updated: false });
+        return { updated: false };
       }
       assert.equal(mutation.revision, String(revision), 'retry must use the fresh project snapshot');
       savedMutation = mutation;
@@ -291,7 +293,7 @@ try {
       dbState.reports.unshift(...mutation.reports);
       dbState.dedupCandidates = mutation.dedupCandidates;
       dbState.events.unshift(mutation.event);
-      return JSON.stringify({ updated: true });
+      return { updated: true };
     }
     throw new Error(`Unexpected database operation: ${action}`);
   };
@@ -307,17 +309,13 @@ try {
   assert.equal(dbState.users[1].emailAuth.sessionVersion, 'new-postgres-session');
   assert.equal(dbState.studies.length, 2);
   assert.ok(pgPayload.imports.some(item => item.filename === 'pg-race.bib'));
-  childProcess.execFileSync = originalExec;
+  postgresState.runPostgresStateIo = runPostgresStateIo;
 
-  // Execute the actual bridge helper with a client double, including its SQL
+  // Execute the import transaction with a client double, including its SQL
   // transaction and access checks, rather than testing a copied implementation.
-  const pgSource = fs.readFileSync(path.join(root, 'scripts/postgres-state-io.mjs'), 'utf8');
-  const context = {};
-  vm.runInNewContext(pgSource.slice(0, pgSource.indexOf('run().catch')).replace('import { Client } from "pg";', '') +
-    '\nthis.writeImport = writeImportBatchMutation;', context);
   async function exerciseBridge({ actor = reviewer, currentProject = project, currentRevision = savedMutation.revision, locked = false } = {}) {
     const queries = [];
-    const result = await context.writeImport({ query: async (sql, params) => {
+    const result = await writeImportBatchMutation({ query: async (sql, params) => {
       queries.push({ sql, params });
       if (locked && sql.startsWith('LOCK TABLE app_users')) throw Object.assign(new Error('Lock conflict'), { code: '55P03' });
       if (sql.startsWith('SELECT id, is_admin FROM app_users')) return { rows: actor ? [{ id: actor.id, is_admin: actor.isAdmin }] : [] };
@@ -357,15 +355,12 @@ try {
   // --postgres also exercises a disposable PostgreSQL cluster. It listens only
   // on its temporary Unix socket, never a TCP port or an existing database.
   if (process.argv.includes('--postgres')) {
-    databaseBin = originalExec('pg_config', ['--bindir'], { encoding: 'utf8' }).trim();
-    originalExec(path.join(databaseBin, 'initdb'), ['-D', path.join(temp, 'db'), '-A', 'trust', '-U', 'import-test', '--no-locale'], { stdio: 'pipe' });
-    originalExec(path.join(databaseBin, 'pg_ctl'), ['-D', path.join(temp, 'db'), '-l', path.join(temp, 'postgres.log'), '-o', `-k ${temp} -c listen_addresses=''`, '-w', 'start'], { stdio: 'pipe' });
+    databaseBin = execFileSync('pg_config', ['--bindir'], { encoding: 'utf8' }).trim();
+    execFileSync(path.join(databaseBin, 'initdb'), ['-D', path.join(temp, 'db'), '-A', 'trust', '-U', 'import-test', '--no-locale'], { stdio: 'pipe' });
+    execFileSync(path.join(databaseBin, 'pg_ctl'), ['-D', path.join(temp, 'db'), '-l', path.join(temp, 'postgres.log'), '-o', `-k ${temp} -c listen_addresses=''`, '-w', 'start'], { stdio: 'pipe' });
     databaseStarted = true;
     process.env.DATABASE_URL = `postgresql://import-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
-    originalExec(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
-    const invokeBridge = (action, state) => JSON.parse(originalExec(process.execPath, [path.join(root, 'scripts/postgres-state-io.mjs'), action], {
-      cwd: root, env: process.env, input: state === undefined ? undefined : JSON.stringify(state), encoding: 'utf8'
-    }).trim() || 'null');
+    execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
     const scopedFixture = fixture();
     scopedFixture.projects[0].blindMode = true;
     scopedFixture.projects.push(
@@ -393,16 +388,16 @@ try {
       { id: 'hidden-event', entity: 'hidden-candidate', actor: admin.name, action: 'Private event', time: '2026-01-01T00:00:00Z' },
       { id: 'legacy-event', entity: 'unknown-entity', actor: admin.name, action: 'Legacy event', time: '2025-12-31T00:00:00Z' }
     );
-    invokeBridge('write', scopedFixture);
+    assert.equal((await runPostgresStateIo('write', scopedFixture)).updated, true);
     for (const actor of [admin, reviewer]) {
-      childProcess.execFileSync = (file, args, options) => args[1] === 'read-workspace-state'
-        ? JSON.stringify({ ready: false, state: null })
-        : originalExec(file, args, options);
-      const expected = store.getAppStateForUser(actor.id);
-      childProcess.execFileSync = originalExec;
-      assert.deepEqual(store.getAppStateForUser(actor.id), expected, 'scoped workspace matches the existing authorized payload');
+      postgresState.runPostgresStateIo = async (action, payload) => action === 'read-workspace-state'
+        ? { ready: false, state: null }
+        : runPostgresStateIo(action, payload);
+      const expected = await store.getAppStateForUser(actor.id);
+      postgresState.runPostgresStateIo = runPostgresStateIo;
+      assert.deepEqual(await store.getAppStateForUser(actor.id), expected, 'scoped workspace matches the existing authorized payload');
     }
-    const scoped = invokeBridge('read-workspace-state', { userId: reviewer.id, excludedUserIds: [] });
+    const scoped = await runPostgresStateIo('read-workspace-state', { userId: reviewer.id, excludedUserIds: [] });
     assert.deepEqual(scoped.state.projects.map(item => item.id), [project.id, 'demo-review']);
     assert.deepEqual(scoped.state.studies.map(item => item.id), ['visible-study']);
     assert.deepEqual(scoped.state.reports.map(item => item.id), ['visible-report']);
@@ -410,56 +405,56 @@ try {
     assert.deepEqual(scoped.state.events.map(item => item.id), ['visible-event', 'legacy-event']);
     assert.ok(scoped.state.users.every(user => user.passwordHash === 'redacted' && user.passwordSalt === 'redacted'));
     assert.ok(scoped.state.users.every(user => Object.keys(user.emailAuth).length === 0));
-    assert.deepEqual(store.getAppStateForUser(reviewer.id).decisions.map(item => item.id), ['own-decision'], 'blind review still hides peer decisions');
-    assert.equal(invokeBridge('read-workspace-state', { userId: 'missing', excludedUserIds: [] }).state, null);
-    invokeBridge('write', fixture());
+    assert.deepEqual((await store.getAppStateForUser(reviewer.id)).decisions.map(item => item.id), ['own-decision'], 'blind review still hides peer decisions');
+    assert.equal((await runPostgresStateIo('read-workspace-state', { userId: 'missing', excludedUserIds: [] })).state, null);
+    assert.equal((await runPostgresStateIo('write', fixture())).updated, true);
     let realAttempts = 0;
     let resetInPostgres;
-    childProcess.execFileSync = (file, args, options) => {
-      if (args[1] === 'write-import-batch' && realAttempts++ === 0) {
-        const concurrent = invokeBridge('read');
+    postgresState.runPostgresStateIo = async (action, payload) => {
+      if (action === 'write-import-batch' && realAttempts++ === 0) {
+        const concurrent = await runPostgresStateIo('read');
         concurrent.projects[0].title = 'Real PostgreSQL concurrent edit';
         concurrent.projects[0].recordsTotal = 1;
         concurrent.studies.push({ ...seeds.screeningStudies[0], id: 'real-concurrent-study', projectId: project.id, importItemId: 1, stage: 'title_abstract' });
-        invokeBridge('write', concurrent);
+        assert.equal((await runPostgresStateIo('write', concurrent)).updated, true);
       }
-      return originalExec(file, args, options);
+      return runPostgresStateIo(action, payload);
     };
-    await store.createImportBatchForUser(reviewer.id, project.id, input('real-postgres.bib'), step => {
-      if (step.label === 'Saving import') resetInPostgres = store.adminResetPasswordForUser(admin.id, reviewer.id).temporaryPassword;
+    await store.createImportBatchForUser(reviewer.id, project.id, input('real-postgres.bib'), async step => {
+      if (step.label === 'Saving import') resetInPostgres = (await store.adminResetPasswordForUser(admin.id, reviewer.id)).temporaryPassword;
     });
-    childProcess.execFileSync = originalExec;
+    postgresState.runPostgresStateIo = runPostgresStateIo;
     assert.equal(realAttempts, 2, 'real PostgreSQL rejects the stale revision and accepts a fresh retry');
-    const realState = invokeBridge('read');
+    const realState = await runPostgresStateIo('read');
     assert.equal(realState.projects[0].title, 'Real PostgreSQL concurrent edit');
     assert.equal(realState.studies.length, 2);
     assert.equal(new Set(realState.studies.map(study => study.importItemId)).size, 2);
     assert.ok(realState.imports.some(item => item.filename === 'real-postgres.bib'));
     assert.notEqual(realState.users.find(user => user.id === reviewer.id).emailAuth.sessionVersion, 'old-session');
-    assert.throws(() => store.loginUser(reviewer.email, password), /incorrect/i);
-    assert.equal(store.loginUser(reviewer.email, resetInPostgres).currentUser.id, reviewer.id);
+    await assert.rejects(store.loginUser(reviewer.email, password), /incorrect/i);
+    assert.equal((await store.loginUser(reviewer.email, resetInPostgres)).currentUser.id, reviewer.id);
     await store.createImportBatchForUser(reviewer.id, project.id, input('newest-postgres.bib', `${citation('newest-a', 'Newest first citation')}\n${citation('newest-b', 'Newest second citation')}`));
-    const beforeEdit = invokeBridge('read');
+    const beforeEdit = await runPostgresStateIo('read');
     const newestStudy = beforeEdit.studies[0];
     const batchOrder = beforeEdit.imports.map(item => item.id);
     const studyOrder = beforeEdit.studies.map(item => item.id);
-    store.updateImportStudyForUser(reviewer.id, project.id, newestStudy.importBatchId, newestStudy.id, { title: 'Edited newest citation', year: 2024 });
-    const afterEdit = invokeBridge('read');
+    await store.updateImportStudyForUser(reviewer.id, project.id, newestStudy.importBatchId, newestStudy.id, { title: 'Edited newest citation', year: 2024 });
+    const afterEdit = await runPostgresStateIo('read');
     assert.deepEqual(afterEdit.imports.map(item => item.id), batchOrder, 'editing a prepended batch must preserve persisted batch order');
     assert.deepEqual(afterEdit.studies.map(item => item.id), studyOrder, 'editing a prepended study must preserve persisted citation order');
     assert.equal(afterEdit.studies[0].title, 'Edited newest citation');
-    invokeBridge('write', fixture());
+    assert.equal((await runPostgresStateIo('write', fixture())).updated, true);
     await checkDedupResolutionAfterGrowth('confirmed');
-    invokeBridge('write', fixture());
+    assert.equal((await runPostgresStateIo('write', fixture())).updated, true);
     await checkEditedDedupResolution();
     console.log('Disposable PostgreSQL checks passed: real revision conflict, retry, concurrent project changes, password reset, session revocation, stable import/edit ordering, and duplicate exclusion after a large import.');
   }
   console.log('Import concurrency checks passed: password/session preservation, unrelated changes, overlapping imports, item IDs, dedup resolution, revoked access, PDFs, and incremental PostgreSQL persistence.');
 } finally {
+  await postgresState?.closePostgresStatePool();
   Module._resolveFilename = originalResolve;
-  childProcess.execFileSync = originalExec;
   if (remotePdf) remotePdf.fetchPublicPdf = originalFetchPublicPdf;
-  if (databaseStarted) originalExec(path.join(databaseBin, 'pg_ctl'), ['-D', path.join(temp, 'db'), '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
+  if (databaseStarted) execFileSync(path.join(databaseBin, 'pg_ctl'), ['-D', path.join(temp, 'db'), '-m', 'immediate', '-w', 'stop'], { stdio: 'pipe' });
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);
   fs.rmSync(temp, { recursive: true, force: true });

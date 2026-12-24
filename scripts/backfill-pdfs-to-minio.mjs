@@ -1,9 +1,10 @@
 import crypto from "crypto";
-import { execFileSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { Client } from "pg";
+import { executePostgresOperation } from "../lib/postgresQueries.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const projectRoot = path.resolve(path.dirname(scriptPath), "..");
@@ -58,21 +59,25 @@ function usePostgresStateStore() {
   return (process.env.PRISMATICA_STORAGE_MODE ?? "").toLowerCase() === "postgres";
 }
 
-function postgresStateIoScriptPath() {
-  return path.join(projectRoot, "scripts", "postgres-state-io.mjs");
+// Release the read connection before the potentially long MinIO upload.
+async function postgresOperation(action, payload) {
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) throw new Error("DATABASE_URL is required when PRISMATICA_STORAGE_MODE=postgres.");
+  const client = new Client({ connectionString, connectionTimeoutMillis: 10_000 });
+  try {
+    await client.connect();
+    return await executePostgresOperation(client, action, payload);
+  } finally {
+    await client.end();
+  }
 }
 
-function readState() {
+async function readState() {
   if (usePostgresStateStore()) {
-    const output = execFileSync(process.execPath, [postgresStateIoScriptPath(), "read"], {
-      env: process.env,
-      encoding: "utf8",
-      maxBuffer: Infinity
-    }).trim();
-    if (!output) {
+    const state = await postgresOperation("read");
+    if (!state) {
       throw new Error("PostgreSQL state store returned no state.");
     }
-    const state = JSON.parse(output);
     if (!state.__storageRevision) throw new Error("PostgreSQL state has no revision. Cannot safely backfill PDFs.");
     return { state, revision: state.__storageRevision };
   }
@@ -85,15 +90,11 @@ function readState() {
   return { state: JSON.parse(raw), revision: crypto.createHash("sha256").update(raw).digest("hex") };
 }
 
-function writeState(state, revision) {
+async function writeState(state, revision) {
   const conflict = "The workspace changed during backfill. Rerun the backfill to update the remaining PDF references.";
   if (usePostgresStateStore()) {
-    const output = execFileSync(process.execPath, [postgresStateIoScriptPath(), "write"], {
-      env: process.env,
-      input: `${JSON.stringify({ ...state, __expectedRevision: revision })}\n`,
-      encoding: "utf8"
-    });
-    if (JSON.parse(output).updated !== true) throw new Error(conflict);
+    const result = await postgresOperation("write", { ...state, __expectedRevision: revision });
+    if (result.updated !== true) throw new Error(conflict);
     return;
   }
 
@@ -230,7 +231,7 @@ async function run() {
   const options = parseArgs();
   const config = readMinioConfig();
   const client = createS3Client(config);
-  const { state, revision } = readState();
+  const { state, revision } = await readState();
   const reports = Array.isArray(state.reports) ? state.reports : [];
   const stats = {
     considered: 0,
@@ -287,7 +288,7 @@ async function run() {
   }
 
   if (!options.dryRun && stats.updatedState > 0) {
-    writeState(state, revision);
+    await writeState(state, revision);
   }
 
   console.log(

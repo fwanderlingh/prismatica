@@ -8,7 +8,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ candi
     const { candidateId } = await context.params;
     const body = await readJsonBody(request);
     return jsonOk(
-      updateDedupCandidateForUser(
+      await updateDedupCandidateForUser(
         userId,
         candidateId,
         body.status as DedupCandidate["status"],

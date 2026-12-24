@@ -6,7 +6,7 @@ export async function POST(request: Request, context: { params: Promise<{ projec
     const userId = await requireSessionUserId();
     const { projectId } = await context.params;
     const body = await readJsonBody(request);
-    return jsonOk(saveExtractionTemplateForUser(userId, projectId, body));
+    return jsonOk(await saveExtractionTemplateForUser(userId, projectId, body));
   } catch (error) {
     return jsonError(error);
   }

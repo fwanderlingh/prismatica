@@ -7,13 +7,13 @@ export const runtime = "nodejs";
 export async function GET() {
   try {
     const userId = await requireSessionUserId();
-    return NextResponse.json({ backup: getDatabaseBackupForAdmin(userId) }, { headers: { "Cache-Control": "private, no-store" } });
+    return NextResponse.json({ backup: await getDatabaseBackupForAdmin(userId) }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return jsonError(error); }
 }
 
 export async function POST() {
   try {
     const userId = await requireSessionUserId();
-    return NextResponse.json({ backup: createDatabaseBackupForAdmin(userId) }, { status: 202, headers: { "Cache-Control": "private, no-store" } });
+    return NextResponse.json({ backup: await createDatabaseBackupForAdmin(userId) }, { status: 202, headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return jsonError(error); }
 }

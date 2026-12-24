@@ -2,12 +2,13 @@ import crypto from "crypto";
 import { assertEmailConfigured, getEmailConfigurationStatus, sendAccountEmail, type AccountEmailPurpose } from "./transactionalEmail";
 import { groupByKey } from "./collectionIndexes";
 import type { LoadProgress } from "./loadProgress";
-import { execFileSync } from "child_process";
+import { runPostgresStateIo } from "./postgresState";
 import fs from "fs";
 import path from "path";
-import { isDeepStrictEqual } from "util";
+import { isDeepStrictEqual, promisify } from "util";
 import { normalizeAuditHistoryLimit } from "./auditHistory";
-import type { AppAuthSettings, AppReviewSettings, AppMutationPayload, AppStatePayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "./apiTypes";
+import { restorePostgresEmailToken, updatePostgresEmailAccount, type EmailAccount } from "./postgresAccountEmail";
+import type { AuthSessionPayload, AppAuthSettings, AppReviewSettings, AppMutationPayload, AppStatePayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "./apiTypes";
 import { readProfileCredentials, updatePostgresProfile, type ProfileChanges } from "./postgresProfile";
 import { createPdfStorageAdapter } from "./pdfStorage";
 import { acknowledgePdfDeletion, claimPdfDeletions, pdfDeletionJob, pdfDeletionTarget, type PdfDeletionJob } from "./pdfDeletionQueue";
@@ -187,38 +188,6 @@ function usePostgresStateStore() {
   return (process.env.PRISMATICA_STORAGE_MODE ?? "").toLowerCase() === "postgres";
 }
 
-function postgresStateIoScriptPath() {
-  return path.join(process.cwd(), "scripts", "postgres-state-io.mjs");
-}
-
-function runPostgresStateIo(
-  action: "read" | "read-auth-config" | "read-login-account" | "read-session-account" | "read-workspace-state" | "read-import-state" | "read-screening-state" | "write" | "write-import-batch" | "write-import-study" | "write-dedup-decisions" | "write-user-role" | "write-screening-patch" | "detach-report-pdf",
-  payload?: unknown
-) {
-  try {
-    const output = execFileSync(process.execPath, [postgresStateIoScriptPath(), action], {
-      env: process.env,
-      input: action === "read" || action === "read-auth-config" ? undefined : `${JSON.stringify(payload)}\n`,
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      maxBuffer: Infinity
-    });
-    return output.trim();
-  } catch (error) {
-    const failure = error as NodeJS.ErrnoException & { status?: number | null; signal?: NodeJS.Signals | null; stderr?: string | null };
-    const databaseCode = typeof failure?.stderr === "string"
-      ? /^PRISMATICA_ERROR_CODE=([A-Z0-9_]{1,32})$/m.exec(failure.stderr)?.[1]
-      : undefined;
-    const details = [
-      typeof failure?.code === "string" && /^[A-Z0-9_]+$/.test(failure.code) ? `code ${failure.code}` : "",
-      databaseCode ? `database code ${databaseCode}` : "",
-      typeof failure?.status === "number" ? `exit status ${failure.status}` : "",
-      typeof failure?.signal === "string" && /^SIG[A-Z0-9]+$/.test(failure.signal) ? `signal ${failure.signal}` : ""
-    ].filter(Boolean);
-    throw new Error(`PostgreSQL state operation ${action} failed${details.length ? ` (${details.join(", ")})` : ""}.`);
-  }
-}
-
 function readStateFromJsonFile(filePath: string): Partial<PersistedState> | null {
   if (!fs.existsSync(/*turbopackIgnore: true*/ filePath)) {
     return null;
@@ -326,7 +295,7 @@ function createSeedState(): PersistedState {
     version: 1,
     authSettings: defaultAuthSettings(),
     reviewSettings: defaultReviewSettings(),
-    users: [],
+    users: ensureAdminUser([], new Date().toISOString()),
     projects: [],
     imports: [],
     studies: [],
@@ -354,70 +323,123 @@ function hasUnmaterializedLegacyImports(snapshot: Partial<PersistedState>) {
   );
 }
 
-function readState(): PersistedState {
-  if (usePostgresStateStore()) {
-    const serializedState = runPostgresStateIo("read");
-    if (!serializedState) {
-      const fallbackState = readStateFromJsonFile(dataFilePath());
-      const seededState = fallbackState ? normalizeState(fallbackState) : createSeedState();
-      writeState(seededState);
-      return seededState;
+async function readPostgresState(): Promise<PersistedState> {
+  const snapshot = await runPostgresStateIo<StorageSnapshot | null>("read");
+  if (!snapshot) {
+    const fallbackState = readStateFromJsonFile(dataFilePath());
+    const seededState = fallbackState ? normalizeState(fallbackState) : createSeedState();
+    // A concurrent first request may have already initialized this database.
+    const result = await runPostgresStateIo<{ updated: boolean; revision?: string }>("write", {
+      ...seededState, __initializeIfEmpty: true
+    });
+    if (!result.updated) {
+      const current = await runPostgresStateIo<StorageSnapshot | null>("read");
+      if (current) return normalizeStorageSnapshot(current);
+      throw new ApiError("The workspace could not be initialized. Please try again.", 409);
     }
-
-    const parsed = JSON.parse(serializedState) as StorageSnapshot;
-    const needsLegacyImportMigration = hasUnmaterializedLegacyImports(parsed);
-    const normalized = normalizeStorageSnapshot(parsed, needsLegacyImportMigration);
-    if (needsLegacyImportMigration) {
-      writeState(normalized);
-    }
-    return normalized;
+    if (result.revision) storageRevisions.set(seededState, result.revision);
+    return seededState;
   }
 
+  const needsLegacyImportMigration = hasUnmaterializedLegacyImports(snapshot);
+  const normalized = normalizeStorageSnapshot(snapshot, needsLegacyImportMigration);
+  if (needsLegacyImportMigration) await writeState(normalized);
+  return normalized;
+}
+
+// Keep local read-modify-write operations synchronous until the file has been replaced.
+function readFileState(): PersistedState {
   const filePath = dataFilePath();
   if (!fs.existsSync(/*turbopackIgnore: true*/ filePath)) {
     const seedState = createSeedState();
-    writeState(seedState);
+    writeJsonState(seedState);
     return seedState;
   }
 
   const parsed = JSON.parse(fs.readFileSync(/*turbopackIgnore: true*/ filePath, "utf8")) as Partial<PersistedState>;
   if (parsed.pendingPdfDeletions?.length) schedulePdfDeletionRetry();
   const normalized = normalizeState(parsed);
-  if (JSON.stringify(parsed) !== JSON.stringify(normalized)) writeState(normalized);
+  if (JSON.stringify(parsed) !== JSON.stringify(normalized)) writeJsonState(normalized);
   return normalized;
 }
 
-function readWorkspaceState(userId: string): PersistedState {
-  if (!usePostgresStateStore()) return readState();
-  const result = JSON.parse(runPostgresStateIo("read-workspace-state", { userId, excludedUserIds: [...demoUserIds] })) as {
+// The local backend has one JSON file. Authentication needs only its account
+// fields, so do not rebuild workflows or overwrite the unrelated review data.
+function readFileAccounts() {
+  const snapshot = readStateFromJsonFile(dataFilePath());
+  if (!snapshot) {
+    const seed = createSeedState();
+    writeJsonState(seed);
+    return seed;
+  }
+  const users = ensureAdminUser(normalizeUsers(snapshot), new Date().toISOString());
+  const accounts = { ...snapshot, users, authSettings: normalizeAuthSettings(snapshot.authSettings) };
+  if (!isDeepStrictEqual(snapshot.users, users)) writeJsonState(accounts);
+  return accounts;
+}
+
+// A fresh database can seed its administrator without reading review tables.
+// Only a pre-existing JSON or legacy blob store needs the one-time full import.
+async function initializePostgresAuth() {
+  const initialized = await runPostgresStateIo<{ importLegacy: boolean; snapshot?: StorageSnapshot }>("initialize-auth", {
+    admin: ensureAdminUser([], new Date().toISOString())[0],
+    authSettings: defaultAuthSettings(),
+    excludedUserIds: [...demoUserIds],
+    hasJsonFile: fs.existsSync(/*turbopackIgnore: true*/ dataFilePath())
+  });
+  if (!initialized.importLegacy) return;
+  const legacy = initialized.snapshot ?? readStateFromJsonFile(dataFilePath());
+  if (!legacy) throw new Error("The legacy account store is unavailable.");
+  const result = await runPostgresStateIo<{ updated: boolean }>("write", { ...normalizeState(legacy), __initializeIfEmpty: true });
+  if (!result.updated) {
+    const current = await runPostgresStateIo<RegistrationState>("read-registration-state", { excludedUserIds: [...demoUserIds] });
+    if (!current.ready) throw new ApiError("Account setup is still in progress. Please try again.", 503);
+  }
+}
+
+type RegistrationState = AppAuthSettings & { ready: boolean; userCount: number };
+
+async function readInitializedAccount<T extends { ready: boolean }>(read: () => Promise<T>): Promise<T> {
+  let result = await read();
+  if (!result.ready) {
+    await initializePostgresAuth();
+    result = await read();
+  }
+  if (!result.ready) throw new Error("Account initialization failed.");
+  return result;
+}
+
+function readRegistrationState() {
+  return readInitializedAccount(() => runPostgresStateIo<RegistrationState>("read-registration-state", { excludedUserIds: [...demoUserIds] }));
+}
+
+async function readWorkspaceState(userId: string): Promise<PersistedState> {
+  if (!usePostgresStateStore()) return readFileState();
+  const result = await runPostgresStateIo("read-workspace-state", { userId, excludedUserIds: [...demoUserIds] }) as {
     ready: boolean;
     state: StorageSnapshot | null;
     formerContributorIds?: string[];
   };
-  if (!result.ready) return readState();
+  if (!result.ready) return readPostgresState();
   if (!result.state) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
-  if (hasUnmaterializedLegacyImports(result.state)) return readState();
+  if (hasUnmaterializedLegacyImports(result.state)) return readPostgresState();
   const state = normalizeState(result.state, false, { formerContributorIds: result.formerContributorIds });
   readOnlyWorkspaceStates.add(state);
   return state;
 }
 
-function writeState(state: PersistedState, replacedPdf?: PdfDeletionJob) {
+async function writeState(state: PersistedState, replacedPdf?: PdfDeletionJob) {
   if (readOnlyWorkspaceStates.has(state)) throw new Error("Cannot write a read-only workspace snapshot.");
   if (usePostgresStateStore()) {
-    const serializedResult = runPostgresStateIo("write", {
+    const result = await runPostgresStateIo<{ updated: boolean; revision?: string }>("write", {
       ...state,
       __expectedRevision: storageRevisions.get(state),
       __replacedPdf: replacedPdf
     });
-    if (replacedPdf && !serializedResult) throw new Error("PostgreSQL did not confirm the PDF replacement.");
-    if (serializedResult) {
-      const result = JSON.parse(serializedResult) as { updated: boolean; revision?: string };
-      if (!result.updated) {
-        throw new ApiError("The workspace changed while saving. Refresh the page and try again.", 409);
-      }
-      if (result.revision) storageRevisions.set(state, result.revision);
+    if (!result.updated) {
+      throw new ApiError("The workspace changed while saving. Refresh the page and try again.", 409);
     }
+    if (result.revision) storageRevisions.set(state, result.revision);
     return;
   }
 
@@ -442,21 +464,21 @@ function changedReviewItems<T extends { id: string }>(before: T[], after: T[]) {
   };
 }
 
-function withReviewMutation(
+async function withReviewMutation(
   userId: string,
   projectId: string,
   mutate: (state: PersistedState) => AppMutationPayload
-): AppMutationPayload {
+): Promise<AppMutationPayload> {
   if (!usePostgresStateStore()) {
-    const state = readState();
+    const state = readFileState();
     const payload = mutate(state);
-    writeState(state);
+    await writeState(state);
     return payload;
   }
 
   let sessionVersion: string | undefined;
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const snapshot = JSON.parse(runPostgresStateIo("read-screening-state", { projectId })) as {
+    const snapshot = await runPostgresStateIo("read-screening-state", { projectId }) as {
       state: StorageSnapshot | null;
       revision: string;
     };
@@ -482,7 +504,7 @@ function withReviewMutation(
     const oldEventIds = new Set(state.events.map((event) => event.id));
     const payload = mutate(state);
     const project = state.projects.find((item) => item.id === projectId);
-    const result = JSON.parse(runPostgresStateIo("write-screening-patch", {
+    const result = await runPostgresStateIo("write-screening-patch", {
       userId,
       projectId,
       revision: snapshot.revision,
@@ -496,28 +518,27 @@ function withReviewMutation(
       },
       screeningCheckouts: state.screeningCheckouts.filter((checkout) => checkout.projectId === projectId),
       events: state.events.filter((event) => !oldEventIds.has(event.id)).reverse()
-    })) as { updated: boolean; status?: number; error?: string };
+    }) as { updated: boolean; status?: number; error?: string };
     if (result.updated) return payload;
     if (result.status) throw new ApiError(result.error ?? "You no longer have access to this review.", result.status);
   }
   throw new ApiError("The review changed while saving. Please try your choice again.", 409);
 }
 
-function persistImportBatchForUser(
+async function persistImportBatchForUser(
   userId: string,
   projectId: string,
   prepared: { batch: ImportBatch; studies: Study[]; reports: Report[]; fileWarnings: string[] }
-): PersistedState {
+): Promise<PersistedState> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const snapshot = usePostgresStateStore()
-      ? JSON.parse(runPostgresStateIo("read-import-state", { projectId })) as { state: Partial<PersistedState> | null; revision: string }
+      ? await runPostgresStateIo("read-import-state", { projectId }) as { state: Partial<PersistedState> | null; revision: string }
       : null;
     if (snapshot && !snapshot.state) {
       throw new ApiError("The review is no longer available. Refresh the page to continue.", 409);
     }
-    // No await between this fresh read and persistence: asynchronous preparation
-    // must never write its old account, settings, or review snapshot back.
-    const state = snapshot?.state ? normalizeState(snapshot.state, false) : readState();
+    // File mode saves this fresh snapshot synchronously. PostgreSQL verifies its revision on commit.
+    const state = snapshot?.state ? normalizeState(snapshot.state, false) : readFileState();
     const currentUser = getUser(state, userId);
     if (!currentUser) {
       throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -552,10 +573,10 @@ function persistImportBatchForUser(
     appendEvent(state, currentUser.name, `Imported ${batch.records} records from ${batch.filename}${pdfSummary}`, projectId, currentUser.id);
 
     if (!snapshot) {
-      writeState(state);
+      await writeState(state);
       return state;
     }
-    const result = JSON.parse(runPostgresStateIo("write-import-batch", {
+    const result = await runPostgresStateIo("write-import-batch", {
       userId,
       projectId,
       revision: snapshot.revision,
@@ -565,7 +586,7 @@ function persistImportBatchForUser(
       reports: prepared.reports,
       dedupCandidates: state.dedupCandidates.filter((candidate) => isDedupCandidateForProject(candidate, projectId)),
       event: state.events[0]
-    })) as { updated: boolean; status?: number; error?: string };
+    }) as { updated: boolean; status?: number; error?: string };
     if (result.updated) {
       return state;
     }
@@ -578,7 +599,7 @@ function persistImportBatchForUser(
   throw new ApiError("The review changed while saving this import. Please try again.", 409);
 }
 
-function persistImportStudyMutation(
+async function persistImportStudyMutation(
   state: PersistedState,
   projectId: string,
   importId: string,
@@ -586,7 +607,7 @@ function persistImportStudyMutation(
   refreshDedupCandidates = false
 ) {
   if (!usePostgresStateStore()) {
-    writeState(state);
+    await writeState(state);
     return;
   }
 
@@ -598,7 +619,7 @@ function persistImportStudyMutation(
     throw new Error("Import study persistence data is incomplete.");
   }
 
-  const serializedResult = runPostgresStateIo("write-import-study", {
+  const result = await runPostgresStateIo<{ updated: boolean }>("write-import-study", {
     __expectedRevision: storageRevisions.get(state),
     study,
     studyPosition: state.studies.findIndex((item) => item.id === study.id) + 1,
@@ -613,25 +634,23 @@ function persistImportStudyMutation(
       ? state.dedupCandidates.filter((candidate) => getDedupCandidateProjectId(candidate) === projectId)
       : undefined
   });
-  if (serializedResult && !JSON.parse(serializedResult).updated) {
+  if (!result.updated) {
     throw new ApiError("The review changed while saving. Refresh the page and try again.", 409);
   }
 }
 
-function persistDedupDecisions(
+async function persistDedupDecisions(
   state: PersistedState,
   candidates: Array<{ candidate: DedupCandidate; expectedStatus: DedupCandidate["status"] }>,
   project: ReviewProject,
   event: WorkflowEvent
 ) {
   if (!usePostgresStateStore()) {
-    writeState(state);
+    await writeState(state);
     return true;
   }
 
-  const result = JSON.parse(
-    runPostgresStateIo("write-dedup-decisions", { candidates, project, event, __expectedRevision: storageRevisions.get(state) })
-  ) as { updated: boolean };
+  const result = await runPostgresStateIo("write-dedup-decisions", { candidates, project, event, __expectedRevision: storageRevisions.get(state) }) as { updated: boolean };
   return result.updated;
 }
 
@@ -737,18 +756,22 @@ function migrateLegacyPaperComments(studies: Study[], decisions: Decision[], use
   });
 }
 
-function normalizeState(state: Partial<PersistedState>, rebuildDerivedState = true, scopedWorkspace?: { formerContributorIds?: string[] }): PersistedState {
-  const now = new Date().toISOString();
-  const authSettings = normalizeAuthSettings(state.authSettings);
-  const reviewSettings = normalizeReviewSettings(state.reviewSettings);
+function normalizeUsers(state: Partial<PersistedState>) {
   const persistedUsers = Array.isArray(state.users) ? state.users.filter((user) => !demoUserIds.has(user.id)) : [];
-  const normalizedUsers = persistedUsers.map((user) => ({
+  return persistedUsers.map((user) => ({
     ...user,
     isAdmin: Boolean(user.isAdmin),
     websiteTheme: normalizeWebsiteTheme(user.websiteTheme),
     websitePalette: normalizeWebsitePalette(user.websitePalette),
     websiteWidth: normalizeWebsiteWidth(user.websiteWidth)
   }));
+}
+
+function normalizeState(state: Partial<PersistedState>, rebuildDerivedState = true, scopedWorkspace?: { formerContributorIds?: string[] }): PersistedState {
+  const now = new Date().toISOString();
+  const authSettings = normalizeAuthSettings(state.authSettings);
+  const reviewSettings = normalizeReviewSettings(state.reviewSettings);
+  const normalizedUsers = normalizeUsers(state);
   // A scoped read can legitimately omit every administrator.
   const users = scopedWorkspace ? normalizedUsers : ensureAdminUser(normalizedUsers, now);
   const userIds = new Set(users.map((user) => user.id));
@@ -1553,16 +1576,16 @@ function buildProjectWorkflowConflicts(state: PersistedState, project: ReviewPro
   return [...titleAbstractConflicts, ...fullTextConflicts];
 }
 
-export function getAppStateForUser(userId: string): AppStatePayload {
-  return buildPayload(readWorkspaceState(userId), userId);
+export async function getAppStateForUser(userId: string): Promise<AppStatePayload> {
+  return buildPayload(await readWorkspaceState(userId), userId);
 }
 
-export function canAccessProjectRoute(projectId: string, userId: string | null) {
+export async function canAccessProjectRoute(projectId: string, userId: string | null) {
   if (!userId) {
     return false;
   }
 
-  const state = readState();
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const project = getProject(state, projectId);
   if (!project) {
     return reviewProjects.some((seedProject) => seedProject.id === projectId);
@@ -1571,8 +1594,8 @@ export function canAccessProjectRoute(projectId: string, userId: string | null) 
   return Boolean(user?.isAdmin || isProjectMember(project, userId));
 }
 
-export function deleteProjectForUser(userId: string, projectId: string): AppMutationPayload {
-  const state = readState();
+export async function deleteProjectForUser(userId: string, projectId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -1605,7 +1628,7 @@ export function deleteProjectForUser(userId: string, projectId: string): AppMuta
   );
 
   appendEvent(state, currentUser.name, `Deleted review ${project.title}`, projectId);
-  writeState(state);
+  await writeState(state);
 
   return {
     ...buildPayload(state, currentUser.id),
@@ -1613,18 +1636,18 @@ export function deleteProjectForUser(userId: string, projectId: string): AppMuta
   };
 }
 
-export function getPublicAuthConfig(): PublicAuthConfigPayload {
+export async function getPublicAuthConfig(): Promise<PublicAuthConfigPayload> {
   const authSettings = usePostgresStateStore()
-    ? normalizeAuthSettings(JSON.parse(runPostgresStateIo("read-auth-config")) as Partial<AppAuthSettings>)
-    : readState().authSettings;
+    ? normalizeAuthSettings(await runPostgresStateIo("read-auth-config") as Partial<AppAuthSettings>)
+    : readFileAccounts().authSettings;
   return {
     authSettings,
     captcha: createRegistrationCaptcha()
   };
 }
 
-export function updateAuthSettingsForUser(adminUserIdInput: string, settings: Partial<AppAuthSettings>): AppMutationPayload {
-  const state = readState();
+export async function updateAuthSettingsForUser(adminUserIdInput: string, settings: Partial<AppAuthSettings>): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const adminUser = requireAdminUser(state, adminUserIdInput);
   if (settings.transactionalEmailEnabled === true) {
     const status = getEmailConfigurationStatus();
@@ -1641,15 +1664,15 @@ export function updateAuthSettingsForUser(adminUserIdInput: string, settings: Pa
   if (previousSettings.transactionalEmailEnabled !== state.authSettings.transactionalEmailEnabled) {
     appendEvent(state, adminUser.name, state.authSettings.transactionalEmailEnabled ? "Enabled transactional email" : "Disabled transactional email", adminUser.id);
   }
-  writeState(state);
+  await writeState(state);
   return { ...buildPayload(state, adminUser.id), message: "Website authentication settings saved." };
 }
 
-export function updateReviewSettingsForUser(
+export async function updateReviewSettingsForUser(
   adminUserIdInput: string,
   settings: Partial<AppReviewSettings>
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const adminUser = requireAdminUser(state, adminUserIdInput);
 
   const previousSettings = normalizeReviewSettings(state.reviewSettings);
@@ -1670,163 +1693,195 @@ export function updateReviewSettingsForUser(
   if (eventMessage) {
     appendEvent(state, adminUser.name, eventMessage, adminUser.id);
   }
-  writeState(state);
+  await writeState(state);
   return {
     ...buildPayload(state, adminUser.id),
     message: reviewSettingsChanged ? "Global review settings saved." : ""
   };
 }
 
-export function loginUser(email: string, password: string): AppStatePayload {
-  const normalizedEmail = email.trim().toLowerCase();
-  if (usePostgresStateStore()) {
-    const result = JSON.parse(runPostgresStateIo("read-login-account", { email: normalizedEmail, excludedUserIds: [...demoUserIds] })) as {
-      ready: boolean;
-      transactionalEmailEnabled: boolean;
-      account: Pick<StoredUser, "id" | "passwordHash" | "passwordSalt" | "emailAuth"> | null;
-    };
-    if (result.ready) {
-      const account = result.account;
-      if (!account || !account.passwordHash || !account.passwordSalt || !password || !verifyPassword(password, account)) {
-        throw new ApiError("Email or password is incorrect.", 401);
-      }
-      if (result.transactionalEmailEnabled && account.emailAuth?.verificationRequired) {
-        throw new ApiError("Confirm your email before signing in. You can request a new confirmation email below.", 403);
-      }
-      const state = readWorkspaceState(account.id);
-      const latest = JSON.parse(runPostgresStateIo("read-login-account", { email: normalizedEmail, excludedUserIds: [...demoUserIds] })) as typeof result;
-      const user = state.users.find((candidate) => candidate.id === account.id && candidate.email.toLowerCase() === normalizedEmail);
-      if (!user || !latest.ready || !latest.account || latest.account.id !== account.id ||
-          latest.account.passwordHash !== account.passwordHash || latest.account.passwordSalt !== account.passwordSalt) {
-        throw new ApiError("Email or password is incorrect.", 401);
-      }
-      if (latest.transactionalEmailEnabled && latest.account.emailAuth?.verificationRequired) {
-        throw new ApiError("Confirm your email before signing in. You can request a new confirmation email below.", 403);
-      }
-      return buildPayload(state, user.id);
-    }
-  }
-  const state = readState();
-  const user = state.users.find((candidate) => candidate.email.toLowerCase() === normalizedEmail);
+type AuthenticatedAccount = AuthSessionPayload & { sessionVersion: string };
+type LoginAccount = AppUser & Pick<StoredUser, "passwordHash" | "passwordSalt" | "emailAuth">;
+type AccountLookup<T> = { ready: boolean; transactionalEmailEnabled: boolean; account: T | null };
 
-  if (!user || !password || !verifyPassword(password, user)) {
-    throw new ApiError("Email or password is incorrect.", 401);
-  }
+const derivePassword = promisify<string, string, number, Buffer>(crypto.scrypt);
 
-  if (state.authSettings.transactionalEmailEnabled && user.emailAuth?.verificationRequired) {
-    throw new ApiError("Confirm your email before signing in. You can request a new confirmation email below.", 403);
-  }
-  return buildPayload(state, user.id);
+function authenticatedAccount(user: AppUser & Pick<StoredUser, "emailAuth">): AuthenticatedAccount {
+  return { currentUser: publicUser(user), sessionVersion: user.emailAuth?.sessionVersion ?? "" };
 }
 
-export function getUserSessionState(userId: string) {
-  if (usePostgresStateStore()) {
-    const result = JSON.parse(runPostgresStateIo("read-session-account", { userId, excludedUserIds: [...demoUserIds] })) as {
-      ready: boolean;
-      transactionalEmailEnabled: boolean;
-      account: Pick<StoredUser, "isAdmin" | "emailAuth"> | null;
-    };
-    if (result.ready) {
-      const user = result.account;
-      if (!user || (result.transactionalEmailEnabled && user.emailAuth?.verificationRequired)) return null;
-      return { version: user.emailAuth?.sessionVersion ?? "", isAdmin: user.isAdmin };
-    }
+function requireVerifiedEmail(user: Pick<StoredUser, "emailAuth">, enabled: boolean) {
+  if (enabled && user.emailAuth?.verificationRequired) {
+    throw new ApiError("Confirm your email before signing in. You can request a new confirmation email below.", 403);
   }
-  const state = readState();
-  const user = getUser(state, userId);
-  if (!user || (state.authSettings.transactionalEmailEnabled && user.emailAuth?.verificationRequired)) return null;
+}
+
+export async function loginUser(email: string, password: string): Promise<AuthenticatedAccount> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const invalid = () => new ApiError("Email or password is incorrect.", 401);
+  if (!usePostgresStateStore()) {
+    const { users, authSettings } = readFileAccounts();
+    const user = users.find(candidate => candidate.email.toLowerCase() === normalizedEmail);
+    if (!user || !password || !verifyPassword(password, user)) throw invalid();
+    requireVerifiedEmail(user, authSettings.transactionalEmailEnabled);
+    return authenticatedAccount(user);
+  }
+
+  const read = () => runPostgresStateIo<AccountLookup<LoginAccount>>("read-login-account", {
+    email: normalizedEmail, excludedUserIds: [...demoUserIds]
+  });
+  const result = await readInitializedAccount(read);
+  const account = result.account;
+  if (!account?.passwordHash || !account.passwordSalt || !password) throw invalid();
+  // Password derivation runs outside the event loop and holds no database connection.
+  const actual = await derivePassword(password, account.passwordSalt, 64);
+  const expected = Buffer.from(account.passwordHash, "hex");
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) throw invalid();
+  requireVerifiedEmail(account, result.transactionalEmailEnabled);
+
+  // The account could have been reset, removed or had its role changed during verification.
+  const latest = await read();
+  const user = latest.account;
+  if (!latest.ready || !user || user.id !== account.id || user.passwordHash !== account.passwordHash ||
+      user.passwordSalt !== account.passwordSalt || user.emailAuth?.sessionVersion !== account.emailAuth?.sessionVersion) {
+    throw invalid();
+  }
+  requireVerifiedEmail(user, latest.transactionalEmailEnabled);
+  return authenticatedAccount(user);
+}
+
+export async function getUserSessionState(userId: string) {
+  type SessionAccount = Pick<StoredUser, "isAdmin" | "emailAuth">;
+  let user: SessionAccount | null | undefined;
+  let requireVerification: boolean;
+  if (usePostgresStateStore()) {
+    const read = () => runPostgresStateIo<AccountLookup<SessionAccount>>("read-session-account", {
+      userId, excludedUserIds: [...demoUserIds]
+    });
+    const result = await readInitializedAccount(read);
+    user = result.account;
+    requireVerification = result.transactionalEmailEnabled;
+  } else {
+    const file = readFileAccounts();
+    user = file.users.find(candidate => candidate.id === userId);
+    requireVerification = file.authSettings.transactionalEmailEnabled;
+  }
+  if (!user || (requireVerification && user.emailAuth?.verificationRequired)) return null;
   return { version: user.emailAuth?.sessionVersion ?? "", isAdmin: user.isAdmin };
 }
 
-export function getEmailStatusForAdmin(userId: string) {
-  const state = readState();
+export async function getEmailStatusForAdmin(userId: string) {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   requireAdminUser(state, userId);
   return { enabled: state.authSettings.transactionalEmailEnabled, ...getEmailConfigurationStatus() };
 }
 
 export async function getStorageInfoForAdmin(userId: string) {
-  const state = readState();
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   requireAdminUser(state, userId);
   return collectStorageInfo(state.projects, dataFilePath());
 }
 
-export function getInfrastructureInfoForAdmin(userId: string) {
-  requireAdminUser(readState(), userId);
+export async function getInfrastructureInfoForAdmin(userId: string) {
+  requireAdminUser(usePostgresStateStore() ? await readPostgresState() : readFileState(), userId);
   return getInfrastructureInfo(dataFilePath());
 }
 
-export function getDatabaseBackupForAdmin(userId: string) {
-  requireAdminUser(readState(), userId);
+export async function getDatabaseBackupForAdmin(userId: string) {
+  requireAdminUser(usePostgresStateStore() ? await readPostgresState() : readFileState(), userId);
   return getLatestDatabaseBackup();
 }
 
-export function createDatabaseBackupForAdmin(userId: string) {
-  requireAdminUser(readState(), userId);
+export async function createDatabaseBackupForAdmin(userId: string) {
+  requireAdminUser(usePostgresStateStore() ? await readPostgresState() : readFileState(), userId);
   return startDatabaseBackup(dataFilePath());
 }
 
-export function downloadDatabaseBackupForAdmin(userId: string, id: string) {
-  requireAdminUser(readState(), userId);
+export async function downloadDatabaseBackupForAdmin(userId: string, id: string) {
+  requireAdminUser(usePostgresStateStore() ? await readPostgresState() : readFileState(), userId);
   return openDatabaseBackup(id);
 }
 
+function requireAccountEmail(enabled: boolean) {
+  if (!enabled) throw new ApiError("Email recovery and confirmation are currently disabled. Contact an administrator.", 403);
+}
+
 export async function requestAccountEmail(email: string, purpose: AccountEmailPurpose) {
-  const state = readState();
-  if (!state.authSettings.transactionalEmailEnabled) throw new ApiError("Email recovery and confirmation are currently disabled. Contact an administrator.", 403);
-  assertEmailConfigured();
-  const user = state.users.find((candidate) => candidate.email.toLowerCase() === email.trim().toLowerCase());
-  if (!user || (purpose === "verification" && !user.emailAuth?.verificationRequired)) return;
-  const previous = user.emailAuth?.[purpose];
-  // Persistent per-account cooldown supplements the request/IP limiter.
-  if (previous && previous.issuedAt > Date.now() - 60_000) return;
-  const token = crypto.randomBytes(32).toString("base64url");
-  const hash = crypto.createHash("sha256").update(token).digest("hex");
-  user.emailAuth = { ...user.emailAuth, [purpose]: {
-    hash, issuedAt: Date.now(), passwordHash: user.passwordHash,
-    expiresAt: Date.now() + (purpose === "verification" ? 24 * 60 : 30) * 60_000
-  } };
-  writeState(state);
+  function prepare(user: EmailAccount | undefined, enabled: boolean) {
+    requireAccountEmail(enabled);
+    assertEmailConfigured();
+    if (!user || (purpose === "verification" && !user.emailAuth?.verificationRequired)) return;
+    const previous = user.emailAuth?.[purpose];
+    // Persistent per-account cooldown supplements the request/IP limiter.
+    if (previous && previous.issuedAt > Date.now() - 60_000) return;
+    const token = crypto.randomBytes(32).toString("base64url");
+    const hash = crypto.createHash("sha256").update(token).digest("hex");
+    user.emailAuth = { ...user.emailAuth, [purpose]: {
+      hash, issuedAt: Date.now(), passwordHash: user.passwordHash,
+      expiresAt: Date.now() + (purpose === "verification" ? 24 * 60 : 30) * 60_000
+    } };
+    return { userId: user.id, to: user.email, token, hash, previous };
+  }
+
+  const file = usePostgresStateStore() ? null : readFileAccounts();
+  const message = file
+    ? prepare(file.users.find(user => user.email.toLowerCase() === email.trim().toLowerCase()), file.authSettings.transactionalEmailEnabled)
+    : await updatePostgresEmailAccount({ email }, [...demoUserIds], prepare, initializePostgresAuth);
+  if (!message) return;
+  if (file) writeJsonState(file);
+  const { userId, to, token, hash, previous } = message;
   try {
-    await sendAccountEmail({ enabled: true, to: user.email, purpose, token });
-    return user.id;
+    await sendAccountEmail({ enabled: true, to, purpose, token });
+    return userId;
   } catch (error) {
-    // Reload after network I/O: do not overwrite concurrent account changes.
-    const latest = readState();
-    const target = getUser(latest, user.id);
-    if (target?.emailAuth?.[purpose]?.hash === hash) {
-      target.emailAuth[purpose] = previous;
-      writeState(latest);
+    // Restore only this delivery's token, preserving changes made during the send.
+    if (file) {
+      const latest = readFileAccounts();
+      const target = latest.users.find(user => user.id === userId);
+      if (target?.emailAuth?.[purpose]?.hash === hash) {
+        target.emailAuth[purpose] = previous;
+        writeJsonState(latest);
+      }
+    } else {
+      await restorePostgresEmailToken(userId, purpose, hash, previous);
     }
     throw error;
   }
 }
 
-export function completeAccountEmail(purpose: AccountEmailPurpose, token: string, newPassword = "") {
-  const state = readState();
-  if (!state.authSettings.transactionalEmailEnabled) throw new ApiError("Email recovery and confirmation are currently disabled. Contact an administrator.", 403);
-  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new ApiError("This link is invalid or expired. Request a new email.");
-  const hash = crypto.createHash("sha256").update(token).digest("hex");
-  const user = state.users.find((candidate) => candidate.emailAuth?.[purpose]?.hash === hash);
-  const stored = user?.emailAuth?.[purpose];
-  if (!user || !stored || stored.expiresAt <= Date.now() || stored.passwordHash !== user.passwordHash) {
-    throw new ApiError("This link is invalid or expired. Request a new email.");
+export async function completeAccountEmail(purpose: AccountEmailPurpose, token: string, newPassword = "") {
+  const validFormat = /^[A-Za-z0-9_-]{43}$/.test(token);
+  const hash = validFormat ? crypto.createHash("sha256").update(token).digest("hex") : "";
+  function consume(user: EmailAccount | undefined, enabled: boolean) {
+    requireAccountEmail(enabled);
+    const stored = user?.emailAuth?.[purpose];
+    if (!validFormat || !user || !stored || stored.expiresAt <= Date.now() || stored.passwordHash !== user.passwordHash) {
+      throw new ApiError("This link is invalid or expired. Request a new email.");
+    }
+    if (purpose === "password-reset") {
+      if (newPassword.trim().length < 8 || newPassword.length > 1024) throw new ApiError("Use a password between 8 and 1024 characters.");
+      Object.assign(user, hashPassword(newPassword.trim()));
+    }
+    // Either flow proves mailbox ownership. Reset also invalidates all existing sessions.
+    user.emailAuth = {
+      verificationRequired: false,
+      verifiedAt: new Date().toISOString(),
+      sessionVersion: purpose === "password-reset" ? crypto.randomUUID() : user.emailAuth?.sessionVersion
+    };
+    user.updatedAt = new Date().toISOString();
+    return user.id;
   }
-  if (purpose === "password-reset") {
-    if (newPassword.trim().length < 8 || newPassword.length > 1024) throw new ApiError("Use a password between 8 and 1024 characters.");
-    Object.assign(user, hashPassword(newPassword.trim()));
+
+  if (usePostgresStateStore()) {
+    return updatePostgresEmailAccount({ purpose, hash }, [...demoUserIds], consume, initializePostgresAuth);
   }
-  // Either flow proves mailbox ownership. Reset also invalidates all existing sessions.
-  user.emailAuth = {
-    verificationRequired: false,
-    verifiedAt: new Date().toISOString(),
-    sessionVersion: purpose === "password-reset" ? crypto.randomUUID() : user.emailAuth?.sessionVersion
-  };
-  user.updatedAt = new Date().toISOString();
-  writeState(state);
-  return user.id;
+  const file = readFileAccounts();
+  const id = consume(file.users.find(user => user.emailAuth?.[purpose]?.hash === hash), file.authSettings.transactionalEmailEnabled);
+  writeJsonState(file);
+  return id;
 }
 
-export function registerUser(input: {
+export async function registerUser(input: {
   name?: string;
   email?: string;
   organization?: string;
@@ -1834,19 +1889,20 @@ export function registerUser(input: {
   password?: string;
   captchaToken?: string;
   captchaAnswer?: string;
-}): AppStatePayload {
-  const state = readState();
+}): Promise<AuthenticatedAccount & { verificationRequired: boolean }> {
+  const file = usePostgresStateStore() ? null : readFileAccounts();
+  const settings = file ? { ...file.authSettings, userCount: file.users.length } : await readRegistrationState();
   const name = input.name?.trim() ?? "";
   const email = input.email?.trim().toLowerCase() ?? "";
   const organization = input.organization?.trim() ?? "";
   const rawPassword = input.password ?? "";
   const password = rawPassword.trim();
 
-  if (!state.authSettings.registrationEnabled) {
+  if (!settings.registrationEnabled) {
     throw new ApiError("Public registration is disabled. Ask an administrator for an account.", 403);
   }
 
-  if (state.authSettings.transactionalEmailEnabled) assertEmailConfigured();
+  if (settings.transactionalEmailEnabled) assertEmailConfigured();
   verifyRegistrationCaptcha(input.captchaToken, input.captchaAnswer);
 
   if (!name || !email || !organization || !password) {
@@ -1861,7 +1917,7 @@ export function registerUser(input: {
     throw new ApiError("Enter a valid email address.");
   }
 
-  if (state.users.some((user) => user.email.toLowerCase() === email)) {
+  if (file?.users.some((user) => user.email.toLowerCase() === email)) {
     throw new ApiError("That email already has an account. Sign in instead.", 409);
   }
 
@@ -1875,19 +1931,27 @@ export function registerUser(input: {
     organization,
     title: input.title?.trim() || "Reviewer",
     timezone: "Europe/Rome",
-    avatarColor: pickAvatarColor(state.users.length),
+    avatarColor: pickAvatarColor(settings.userCount),
     websiteTheme: "system",
     websitePalette: "teal",
     websiteWidth: "limited",
-    emailAuth: { verificationRequired: state.authSettings.transactionalEmailEnabled },
+    emailAuth: { verificationRequired: settings.transactionalEmailEnabled },
     ...hashPassword(password),
     createdAt: now,
     updatedAt: now
   };
 
-  state.users.push(newUser);
-  writeState(state);
-  return buildPayload(state, newUser.id);
+  if (file) {
+    file.users.push(newUser);
+    writeJsonState(file);
+  } else {
+    const result = await runPostgresStateIo<{ status: "created" | "duplicate" | "settings-changed" }>("register-account", {
+      user: newUser, excludedUserIds: [...demoUserIds]
+    });
+    if (result.status === "duplicate") throw new ApiError("That email already has an account. Sign in instead.", 409);
+    if (result.status !== "created") throw new ApiError("Registration settings changed. Refresh the page and try again.", 409);
+  }
+  return { ...authenticatedAccount(newUser), verificationRequired: settings.transactionalEmailEnabled };
 }
 
 export async function updateCurrentUserForUser(
@@ -1920,7 +1984,7 @@ export async function updateCurrentUserForUser(
   if (input.websitePalette !== undefined) changes.websitePalette = normalizeWebsitePalette(input.websitePalette);
   if (input.websiteWidth !== undefined) changes.websiteWidth = normalizeWebsiteWidth(input.websiteWidth);
 
-  const state = usePostgresStateStore() ? null : readState();
+  const state = usePostgresStateStore() ? null : readFileState();
   const user = state ? getUser(state, userId) : undefined;
   const newPassword = input.newPassword?.trim() ?? "";
   let passwordUpdate;
@@ -1953,13 +2017,13 @@ export async function updateCurrentUserForUser(
   }
   if (passwordUpdate || Object.keys(changes).length) {
     Object.assign(user, changes, { updatedAt: new Date().toISOString() });
-    writeState(state);
+    await writeState(state);
   }
   return { currentUser: publicUser(user) };
 }
 
-export function adminResetPasswordForUser(adminUserIdInput: string, targetUserId: string): AppMutationPayload {
-  const state = readState();
+export async function adminResetPasswordForUser(adminUserIdInput: string, targetUserId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const adminUser = requireAdminUser(state, adminUserIdInput);
   const targetUser = getUser(state, targetUserId);
 
@@ -1986,7 +2050,7 @@ export function adminResetPasswordForUser(adminUserIdInput: string, targetUserId
       : candidate
   );
   appendEvent(state, adminUser.name, `Reset password for ${targetUser.name}`, targetUserId);
-  writeState(state);
+  await writeState(state);
 
   return {
     ...buildPayload(state, adminUser.id),
@@ -1995,8 +2059,8 @@ export function adminResetPasswordForUser(adminUserIdInput: string, targetUserId
   };
 }
 
-export function adminDeleteUserForUser(adminUserIdInput: string, targetUserId: string): AppMutationPayload {
-  const state = readState();
+export async function adminDeleteUserForUser(adminUserIdInput: string, targetUserId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const adminUser = requireAdminUser(state, adminUserIdInput);
   const targetUser = getUser(state, targetUserId);
 
@@ -2058,7 +2122,7 @@ export function adminDeleteUserForUser(adminUserIdInput: string, targetUserId: s
     (candidate) => !solelyOwnedProjectIds.has(candidate.recordA.projectId ?? "") && !solelyOwnedProjectIds.has(candidate.recordB.projectId ?? "")
   );
   appendEvent(state, adminUser.name, `Deleted account ${targetUser.name}`, targetUserId);
-  writeState(state);
+  await writeState(state);
 
   return {
     ...buildPayload(state, adminUser.id),
@@ -2066,8 +2130,8 @@ export function adminDeleteUserForUser(adminUserIdInput: string, targetUserId: s
   };
 }
 
-export function adminSetUserRoleForUser(adminUserIdInput: string, targetUserId: string, isAdmin: unknown): AppMutationPayload {
-  const state = readState();
+export async function adminSetUserRoleForUser(adminUserIdInput: string, targetUserId: string, isAdmin: unknown): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const adminUser = requireAdminUser(state, adminUserIdInput);
   if (typeof isAdmin !== "boolean") throw new ApiError("Administrator access must be true or false.");
   const targetUser = getUser(state, targetUserId);
@@ -2083,27 +2147,27 @@ export function adminSetUserRoleForUser(adminUserIdInput: string, targetUserId: 
   let changed = targetUser.isAdmin !== isAdmin;
   if (usePostgresStateStore()) {
     // Recheck authorization and the remaining administrators inside the database lock.
-    const result = JSON.parse(runPostgresStateIo("write-user-role", {
+    const result = await runPostgresStateIo("write-user-role", {
       adminUserId: adminUser.id, targetUserId, isAdmin, sessionVersion
-    })) as { changed?: boolean; error?: string; status?: number };
+    }) as { changed?: boolean; error?: string; status?: number };
     if (result.error) throw new ApiError(result.error, result.status ?? 400);
     changed = Boolean(result.changed);
   } else if (changed) {
     targetUser.isAdmin = isAdmin;
     targetUser.emailAuth = { ...targetUser.emailAuth, sessionVersion };
     targetUser.updatedAt = new Date().toISOString();
-    writeState(state);
+    await writeState(state);
   }
 
   return {
-    ...buildPayload(usePostgresStateStore() ? readState() : state, adminUser.id),
+    ...buildPayload(usePostgresStateStore() ? await readPostgresState() : state, adminUser.id),
     message: changed
       ? `${isAdmin ? "Granted" : "Revoked"} administrator access for ${targetUser.name}. They must sign in again.`
       : `Administrator access unchanged for ${targetUser.name}.`
   };
 }
 
-export function adminCreateUserForUser(
+export async function adminCreateUserForUser(
   adminUserIdInput: string,
   input: {
     name?: string;
@@ -2112,8 +2176,8 @@ export function adminCreateUserForUser(
     title?: string;
     password?: string;
   }
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const adminUser = requireAdminUser(state, adminUserIdInput);
 
   const name = input.name?.trim() ?? "";
@@ -2159,7 +2223,7 @@ export function adminCreateUserForUser(
 
   state.users.push(newUser);
   appendEvent(state, adminUser.name, `Created account ${newUser.name}`, newUser.id);
-  writeState(state);
+  await writeState(state);
 
   return {
     ...buildPayload(state, adminUser.id),
@@ -2169,8 +2233,8 @@ export function adminCreateUserForUser(
   };
 }
 
-export function createProjectForUser(userId: string, input: NewProjectInput): AppMutationPayload {
-  const state = readState();
+export async function createProjectForUser(userId: string, input: NewProjectInput): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -2216,7 +2280,7 @@ export function createProjectForUser(userId: string, input: NewProjectInput): Ap
 
   state.projects.unshift(project);
   appendEvent(state, currentUser.name, "Created review project", project.id);
-  writeState(state);
+  await writeState(state);
 
   return {
     ...buildPayload(state, userId),
@@ -2224,8 +2288,8 @@ export function createProjectForUser(userId: string, input: NewProjectInput): Ap
   };
 }
 
-export function updateProjectForUser(userId: string, projectId: string, input: UpdateProjectInput): AppMutationPayload {
-  const state = readState();
+export async function updateProjectForUser(userId: string, projectId: string, input: UpdateProjectInput): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2269,19 +2333,19 @@ export function updateProjectForUser(userId: string, projectId: string, input: U
   );
   resyncProjectWorkflowState(state, requireProjectOwner(state, projectId, userId));
   appendEvent(state, currentUser.name, "Updated project settings", projectId);
-  writeState(state);
+  await writeState(state);
 
   return buildPayload(state, userId);
 }
 
-export function updateProjectMembersForUser(
+export async function updateProjectMembersForUser(
   userId: string,
   projectId: string,
   memberIds: string[],
   ownerIds: string[],
   eventLabel: string
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2309,17 +2373,17 @@ export function updateProjectMembersForUser(
       : candidate
   );
   appendEvent(state, currentUser.name, eventLabel, projectId);
-  writeState(state);
+  await writeState(state);
 
   return buildPayload(state, userId);
 }
 
-export function inviteUserToProjectForUser(
+export async function inviteUserToProjectForUser(
   userId: string,
   projectId: string,
   input: { name?: string; email?: string; title?: string }
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2372,7 +2436,7 @@ export function inviteUserToProjectForUser(
     appendEvent(state, currentUser.name, `Invited ${invitedUser.name} to project team`, projectId);
   }
 
-  writeState(state);
+  await writeState(state);
   return {
     ...buildPayload(state, userId),
     createdUserId: temporaryPassword ? invitedUser.id : undefined,
@@ -2383,8 +2447,8 @@ export function inviteUserToProjectForUser(
   };
 }
 
-export function removeProjectMemberForUser(userId: string, projectId: string, memberId: string): AppMutationPayload {
-  const state = readState();
+export async function removeProjectMemberForUser(userId: string, projectId: string, memberId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2416,13 +2480,13 @@ export function removeProjectMemberForUser(userId: string, projectId: string, me
       : candidate
   );
   appendEvent(state, currentUser.name, `Removed ${removedUser?.name ?? "user"} from project team`, projectId);
-  writeState(state);
+  await writeState(state);
 
   return buildPayload(state, userId);
 }
 
-export function saveExtractionTemplateForUser(userId: string, projectId: string, input: ExtractionTemplateInput): AppMutationPayload {
-  const state = readState();
+export async function saveExtractionTemplateForUser(userId: string, projectId: string, input: ExtractionTemplateInput): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2498,12 +2562,12 @@ export function saveExtractionTemplateForUser(userId: string, projectId: string,
     projectId
   );
   refreshProjectWorkflowSummary(state, projectId);
-  writeState(state);
+  await writeState(state);
   return buildPayload(state, userId);
 }
 
-export function saveExtractionResponseForUser(userId: string, projectId: string, input: ExtractionResponseInput): AppMutationPayload {
-  const state = readState();
+export async function saveExtractionResponseForUser(userId: string, projectId: string, input: ExtractionResponseInput): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   const project = requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2608,12 +2672,12 @@ export function saveExtractionResponseForUser(userId: string, projectId: string,
   );
   appendEvent(state, currentUser.name, `Submitted data extraction for ${report.title}`, report.id);
   refreshProjectWorkflowSummary(state, projectId, [report.id]);
-  writeState(state);
+  await writeState(state);
   return buildPayload(state, userId);
 }
 
-export function saveExtractionConsensusForUser(userId: string, projectId: string, input: ExtractionConsensusInput): AppMutationPayload {
-  const state = readState();
+export async function saveExtractionConsensusForUser(userId: string, projectId: string, input: ExtractionConsensusInput): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   const project = requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2681,7 +2745,7 @@ export function saveExtractionConsensusForUser(userId: string, projectId: string
   context.consensusByReportAndTemplate.set(extractionConsensusKey(report.id, template.id), finalizedConsensus);
   appendEvent(state, currentUser.name, `Finalized extraction consensus for ${report.title}`, report.id);
   syncProjectWorkflowCounts(state, projectId, context);
-  writeState(state);
+  await writeState(state);
   return buildPayload(state, userId);
 }
 
@@ -2697,7 +2761,7 @@ export async function createImportBatchForUser(
   onProgress?: (progress: LoadProgress) => void | Promise<void>
 ): Promise<AppMutationPayload> {
   await onProgress?.({ label: "Loading review data", detail: "Preparing the review for this import." });
-  const state = readState();
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2773,7 +2837,7 @@ export async function createImportBatchForUser(
   }
   await onProgress?.({ label: "Saving import", detail: "Saving citations, duplicate candidates, and retrieval results." });
   const importedStudyIds = new Set(importedStudies.map((study) => study.id));
-  const savedState = persistImportBatchForUser(userId, projectId, {
+  const savedState = await persistImportBatchForUser(userId, projectId, {
     batch: state.imports.find((candidate) => candidate.id === batch.id)!,
     studies: importedStudies,
     reports: state.reports.filter((report) => report.projectId === projectId && importedStudyIds.has(report.studyId)),
@@ -2791,13 +2855,13 @@ export async function createImportBatchForUser(
   };
 }
 
-export function markImportBatchReviewedForUser(
+export async function markImportBatchReviewedForUser(
   userId: string,
   projectId: string,
   importId: string,
   input: { sourceName?: string; filename?: string } = {}
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2837,20 +2901,20 @@ export function markImportBatchReviewedForUser(
   );
   syncProjectAfterImportChange(state, projectId, `Reviewed parser warnings for ${reviewedFilename}`);
   appendEvent(state, currentUser.name, `Reviewed parser warnings for ${reviewedFilename}`, projectId);
-  writeState(state);
+  await writeState(state);
   return {
     ...buildPayload(state, userId),
     message: `Saved details and marked ${reviewedFilename} reviewed.`
   };
 }
 
-export function updateImportBatchForUser(
+export async function updateImportBatchForUser(
   userId: string,
   projectId: string,
   importId: string,
   input: { sourceName?: string; filename?: string }
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2882,12 +2946,12 @@ export function updateImportBatchForUser(
 
   syncProjectAfterImportChange(state, projectId, `Updated import ${filename}`);
   appendEvent(state, currentUser.name, `Updated import ${filename}`, projectId);
-  writeState(state);
+  await writeState(state);
   return buildPayload(state, userId);
 }
 
-export function deleteImportBatchForUser(userId: string, projectId: string, importId: string): AppMutationPayload {
-  const state = readState();
+export async function deleteImportBatchForUser(userId: string, projectId: string, importId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2914,19 +2978,19 @@ export function deleteImportBatchForUser(userId: string, projectId: string, impo
 
   syncProjectAfterImportChange(state, projectId, `Deleted import ${batch.filename}`);
   appendEvent(state, currentUser.name, `Deleted import ${batch.filename}`, projectId);
-  writeState(state);
+  await writeState(state);
   return {
     ...buildPayload(state, userId),
     message: `Deleted ${batch.filename} and ${removedStudyIds.size} citation ${removedStudyIds.size === 1 ? "entry" : "entries"}.`
   };
 }
 
-export function updateStudyCommentForUser(
+export async function updateStudyCommentForUser(
   userId: string,
   projectId: string,
   studyId: string,
   input: { comment: string }
-): AppMutationPayload {
+): Promise<AppMutationPayload> {
   if (typeof input.comment !== "string") {
     throw new ApiError("Paper comment must be text.");
   }
@@ -2967,7 +3031,7 @@ export function updateStudyCommentForUser(
   });
 }
 
-export function updateImportStudyForUser(
+export async function updateImportStudyForUser(
   userId: string,
   projectId: string,
   importId: string,
@@ -2981,8 +3045,8 @@ export function updateImportStudyForUser(
     doi?: string;
     keywords?: string | string[];
   }
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3043,12 +3107,12 @@ export function updateImportStudyForUser(
   syncDedupCandidatesForProject(state, projectId);
   syncProjectAfterImportChange(state, projectId, `Updated imported citation in ${batch.filename}`);
   appendEvent(state, currentUser.name, `Updated imported citation in ${batch.filename}`, studyId);
-  persistImportStudyMutation(state, projectId, importId, studyId, true);
+  await persistImportStudyMutation(state, projectId, importId, studyId, true);
   return buildPayload(state, userId);
 }
 
-export function deleteImportStudyForUser(userId: string, projectId: string, importId: string, studyId: string): AppMutationPayload {
-  const state = readState();
+export async function deleteImportStudyForUser(userId: string, projectId: string, importId: string, studyId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3071,12 +3135,12 @@ export function deleteImportStudyForUser(userId: string, projectId: string, impo
   syncDedupCandidatesForProject(state, projectId);
   syncProjectAfterImportChange(state, projectId, `Deleted imported citation from ${batch.filename}`);
   appendEvent(state, currentUser.name, `Deleted imported citation from ${batch.filename}`, studyId);
-  writeState(state);
+  await writeState(state);
   return buildPayload(state, userId);
 }
 
-export function markImportStudyReviewedForUser(userId: string, projectId: string, importId: string, studyId: string): AppMutationPayload {
-  const state = readState();
+export async function markImportStudyReviewedForUser(userId: string, projectId: string, importId: string, studyId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3097,14 +3161,14 @@ export function markImportStudyReviewedForUser(userId: string, projectId: string
   syncImportBatchAfterStudyChange(state, projectId, importId, true);
   syncProjectAfterImportChange(state, projectId, `Reviewed imported citation in ${batch.filename}`);
   appendEvent(state, currentUser.name, `Reviewed imported citation in ${batch.filename}`, studyId);
-  persistImportStudyMutation(state, projectId, importId, studyId);
+  await persistImportStudyMutation(state, projectId, importId, studyId);
   return {
     ...buildPayload(state, userId),
     message: `Marked "${study.title}" reviewed.`
   };
 }
 
-export function addScreeningDecisionForUser(
+export async function addScreeningDecisionForUser(
   userId: string,
   input: {
     projectId?: string;
@@ -3112,7 +3176,7 @@ export function addScreeningDecisionForUser(
     decisionValue?: DecisionValue;
     note?: string;
   }
-): AppMutationPayload {
+): Promise<AppMutationPayload> {
   return withReviewMutation(userId, input.projectId ?? "", (state) => addScreeningDecisionInState(state, userId, input));
 }
 
@@ -3293,7 +3357,7 @@ function acquireNextTitleAbstractCheckoutForUser(state: PersistedState, project:
   return null;
 }
 
-export function updateScreeningCheckoutForUser(
+export async function updateScreeningCheckoutForUser(
   userId: string,
   input: {
     projectId?: string;
@@ -3304,7 +3368,7 @@ export function updateScreeningCheckoutForUser(
     stage?: string;
     action?: string;
   }
-): AppMutationPayload {
+): Promise<AppMutationPayload> {
   return withReviewMutation(userId, input.projectId ?? "", (state) => updateScreeningCheckoutInState(state, userId, input));
 }
 
@@ -3552,14 +3616,14 @@ function updateScreeningCheckoutInState(state: PersistedState, userId: Parameter
   return buildPayload(state, userId);
 }
 
-export function getReportsForProjectForUser(userId: string, projectId: string) {
-  const state = readState();
+export async function getReportsForProjectForUser(userId: string, projectId: string) {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   requireProjectMember(state, projectId, userId);
   return state.reports.filter((report) => report.projectId === projectId);
 }
 
-export function getConsensusExtractionCsvForUser(userId: string, projectId: string) {
-  const state = readState();
+export async function getConsensusExtractionCsvForUser(userId: string, projectId: string) {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   const project = requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3634,7 +3698,7 @@ export function getConsensusExtractionCsvForUser(userId: string, projectId: stri
   const csv = toCsv([headers, ...rows]);
   const fileName = `${slugify(project.title) || project.id}-consensus-extraction-${new Date().toISOString().slice(0, 10)}.csv`;
   appendEvent(state, currentUser.name, `Exported consensus extraction CSV (${rows.length} studies)`, projectId);
-  writeState(state);
+  await writeState(state);
 
   return {
     fileName,
@@ -3644,7 +3708,7 @@ export function getConsensusExtractionCsvForUser(userId: string, projectId: stri
   };
 }
 
-export function updateReportForUser(
+export async function updateReportForUser(
   userId: string,
   projectId: string,
   reportId: string,
@@ -3654,7 +3718,7 @@ export function updateReportForUser(
     exclusionReasonId?: string;
     note?: string;
   }
-): AppMutationPayload {
+): Promise<AppMutationPayload> {
   return withReviewMutation(userId, projectId, (state) => updateReportInState(state, userId, projectId, reportId, input));
 }
 
@@ -3815,7 +3879,7 @@ export async function uploadReportPdfForUser(
   reportId: string,
   input: { fileName?: string; mimeType?: string; size?: number; contentBase64?: string }
 ): Promise<AppMutationPayload> {
-  const state = readState();
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3856,7 +3920,7 @@ export async function uploadReportPdfForUser(
     }
   }
   const replaced = pdfDeletionJob(report, pdfDeletionTarget(pdfStorage, dataFilePath()));
-  writeState(state, replaced);
+  await writeState(state, replaced);
   if (replaced) await finishPdfDeletion(replaced);
   return buildPayload(state, userId);
 }
@@ -3913,7 +3977,7 @@ export function schedulePdfDeletionRetry() {
 export async function deleteReportPdfForUser(
   userId: string, projectId: string, reportId: string, expectedChecksum?: string, expectedStoragePath?: string
 ): Promise<AppMutationPayload> {
-  const state = readWorkspaceState(userId);
+  const state = usePostgresStateStore() ? await readWorkspaceState(userId) : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -3933,10 +3997,10 @@ export async function deleteReportPdfForUser(
     : candidate);
   appendEvent(state, currentUser.name, `Deleted PDF ${fileName}`, reportId, userId);
   if (usePostgresStateStore()) {
-    const result = JSON.parse(runPostgresStateIo("detach-report-pdf", { userId, job, event: state.events[0] }));
+    const result = await runPostgresStateIo<{ updated: boolean; error?: string; status?: number }>("detach-report-pdf", { userId, job, event: state.events[0] });
     if (!result.updated) throw new ApiError(result.error ?? "The PDF has changed.", result.status ?? 409);
   } else {
-    writeState(state, job);
+    await writeState(state, job);
   }
   const removed = await finishPdfDeletion(job);
   return {
@@ -3946,7 +4010,7 @@ export async function deleteReportPdfForUser(
 }
 
 export async function getReportPdfForUser(userId: string, projectId: string, reportId: string) {
-  const state = readWorkspaceState(userId);
+  const state = await readWorkspaceState(userId);
   requireProjectMember(state, projectId, userId);
   const report = state.reports.find((candidate) => candidate.id === reportId && candidate.projectId === projectId);
   if (!report) {
@@ -3965,7 +4029,7 @@ export async function getReportPdfForUser(userId: string, projectId: string, rep
 }
 
 export async function validateReportPdfForUser(userId: string, projectId: string, reportId: string): Promise<AppMutationPayload> {
-  const state = readState();
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3994,14 +4058,14 @@ export async function validateReportPdfForUser(userId: string, projectId: string
   );
 
   appendEvent(state, currentUser.name, "Accepted uploaded PDF", reportId);
-  writeState(state);
+  await writeState(state);
   return buildPayload(state, userId);
 }
 
-export function undoScreeningDecisionForUser(
+export async function undoScreeningDecisionForUser(
   userId: string,
   input: { projectId?: string; studyId?: string; previousDecisionId?: string }
-): AppMutationPayload {
+): Promise<AppMutationPayload> {
   return withReviewMutation(userId, input.projectId ?? "", (state) => undoScreeningDecisionInState(state, userId, input));
 }
 
@@ -4059,7 +4123,7 @@ function undoScreeningDecisionInState(state: PersistedState, userId: Parameters<
   return buildPayload(state, userId);
 }
 
-export function reopenTitleAbstractDecisionForUser(userId: string, projectId: string, studyId: string): AppMutationPayload {
+export async function reopenTitleAbstractDecisionForUser(userId: string, projectId: string, studyId: string): Promise<AppMutationPayload> {
   return withReviewMutation(userId, projectId, (state) => reopenTitleAbstractDecisionInState(state, userId, projectId, studyId));
 }
 
@@ -4110,12 +4174,12 @@ function reopenTitleAbstractDecisionInState(state: PersistedState, userId: Param
   };
 }
 
-export function correctFullTextExclusionReasonForUser(
+export async function correctFullTextExclusionReasonForUser(
   userId: string,
   projectId: string,
   reportId: string,
   exclusionReasonId: string
-): AppMutationPayload {
+): Promise<AppMutationPayload> {
   return withReviewMutation(userId, projectId, (state) => {
     const currentUser = getUser(state, userId);
     if (!currentUser) {
@@ -4176,7 +4240,7 @@ export function correctFullTextExclusionReasonForUser(
   });
 }
 
-export function reopenFullTextDecisionForUser(userId: string, projectId: string, reportId: string): AppMutationPayload {
+export async function reopenFullTextDecisionForUser(userId: string, projectId: string, reportId: string): Promise<AppMutationPayload> {
   return withReviewMutation(userId, projectId, (state) => reopenFullTextDecisionInState(state, userId, projectId, reportId));
 }
 
@@ -4231,8 +4295,8 @@ function reopenFullTextDecisionInState(state: PersistedState, userId: Parameters
   };
 }
 
-export function reopenExtractionResponseForUser(userId: string, projectId: string, reportId: string): AppMutationPayload {
-  const state = readState();
+export async function reopenExtractionResponseForUser(userId: string, projectId: string, reportId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4285,20 +4349,20 @@ export function reopenExtractionResponseForUser(userId: string, projectId: strin
 
   appendEvent(state, currentUser.name, "Returned extraction to queue", reportId);
   refreshProjectWorkflowSummary(state, projectId, [reportId]);
-  writeState(state);
+  await writeState(state);
   return {
     ...buildPayload(state, userId),
     message: "Extraction returned to the queue."
   };
 }
 
-export function updateDedupCandidateForUser(
+export async function updateDedupCandidateForUser(
   userId: string,
   candidateId: string,
   status: DedupCandidate["status"],
   excludedStudyId?: string
-): AppMutationPayload {
-  const state = readState();
+): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4351,7 +4415,7 @@ export function updateDedupCandidateForUser(
   const updatedCandidate = state.dedupCandidates.find((candidate) => candidate.id === candidateId);
   const event = state.events[0];
   const updatedProject = state.projects.find((candidate) => candidate.id === project.id);
-  if (!updatedCandidate || !updatedProject || !event || !persistDedupDecisions(state, [{ candidate: updatedCandidate, expectedStatus: existingCandidate.status }], updatedProject, event)) {
+  if (!updatedCandidate || !updatedProject || !event || !await persistDedupDecisions(state, [{ candidate: updatedCandidate, expectedStatus: existingCandidate.status }], updatedProject, event)) {
     throw new ApiError("This duplicate pair was already decided by another reviewer. The latest state has been refreshed.", 409);
   }
   return buildPayload(state, userId);
@@ -4367,8 +4431,8 @@ function getDedupCandidateStatusEventLabel(status: DedupCandidate["status"]) {
   return "Reopened duplicate candidate";
 }
 
-export function rejectPendingDedupCandidatesForUser(userId: string, projectId: string): AppMutationPayload {
-  const state = readState();
+export async function rejectPendingDedupCandidatesForUser(userId: string, projectId: string): Promise<AppMutationPayload> {
+  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4403,7 +4467,7 @@ export function rejectPendingDedupCandidatesForUser(userId: string, projectId: s
   const event = state.events[0];
   const changedCandidates = state.dedupCandidates.filter((candidate) => pendingCandidateIds.has(candidate.id));
   const updatedProject = state.projects.find((candidate) => candidate.id === project.id);
-  if (!event || !persistDedupDecisions(
+  if (!event || !await persistDedupDecisions(
     state,
     changedCandidates.map((candidate) => ({ candidate, expectedStatus: "pending" })),
     updatedProject ?? project,
@@ -5499,7 +5563,7 @@ function requireAdminUser(state: PersistedState, userId: string) {
   return user;
 }
 
-function ensureAdminUser(users: StoredUser[], now: string) {
+function ensureAdminUser(users: StoredUser[], now: string): StoredUser[] {
   const adminEmail = (process.env.PRISMATICA_ADMIN_EMAIL ?? "admin@prismatica.local").trim().toLowerCase();
   const adminPassword = process.env.PRISMATICA_ADMIN_PASSWORD ?? "change-me-admin";
   const existingAdmin = users.find((user) => user.isAdmin);

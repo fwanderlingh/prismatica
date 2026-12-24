@@ -6,7 +6,7 @@ export async function GET(_request: Request, context: { params: Promise<{ projec
   try {
     const userId = await requireSessionUserId();
     const { projectId } = await context.params;
-    const exported = getConsensusExtractionCsvForUser(userId, projectId);
+    const exported = await getConsensusExtractionCsvForUser(userId, projectId);
 
     return new Response(exported.csv, {
       headers: {

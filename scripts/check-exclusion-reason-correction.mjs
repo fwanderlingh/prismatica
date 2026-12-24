@@ -4,13 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import Module, { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import childProcess from "node:child_process";
+import { execFileSync } from "node:child_process";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "prismatica-exclusion-reasons-"));
 const originalResolve = Module._resolveFilename;
-const originalExec = childProcess.execFileSync;
 const originalEnv = { ...process.env };
 
 try {
@@ -22,7 +21,7 @@ try {
     typeRoots: [path.join(root, "node_modules/@types")], rootDir: root, outDir: out,
     paths: { "@/*": [path.join(root, "*")] }
   }, files: [path.join(root, "lib/serverStore.ts"), path.join(root, "lib/exportConsistency.ts")] }));
-  originalExec(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "-p", config], { stdio: "inherit" });
+  execFileSync(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "-p", config], { stdio: "inherit" });
   Module._resolveFilename = function (name, parent, ...args) {
     if (name.startsWith("@/")) name = path.join(out, name.slice(2));
     return originalResolve.call(this, name, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, "node_modules")] }, ...args);
@@ -33,6 +32,7 @@ try {
     PRISMATICA_ADMIN_EMAIL: "reason-admin@example.test", PRISMATICA_ADMIN_PASSWORD: "isolated-reason-password"
   });
   const store = require(path.join(out, "lib/serverStore.js"));
+  const postgresState = require(path.join(out, "lib/postgresState.js"));
   const seeds = require(path.join(out, "lib/prismaData.js"));
   const { getCountsForProject } = require(path.join(out, "lib/workflowSelectors.js"));
   const { getExportConsistency } = require(path.join(out, "lib/exportConsistency.js"));
@@ -97,10 +97,10 @@ try {
 
   for (const badReason of [undefined, "Not in Eglish", "not in english"]) {
     write(fixture(badReason));
-    const before = store.getAppStateForUser("owner");
+    const before = await store.getAppStateForUser("owner");
     const baseline = read();
     assert.equal(consistency(before).excludedWithoutReasonCount, 1);
-    const payload = correct("owner", " Not in English ");
+    const payload = await correct("owner", " Not in English ");
     const state = read();
     const replacement = currentExclusions(state).find(d => d.userId === "reviewer-a");
     assert.equal(currentExclusions(state).length, 2, "repair does not add an independent vote");
@@ -121,7 +121,7 @@ try {
     assert.equal(consistency(payload).excludedWithoutReasonCount, 0);
     assert.equal(consistency(payload).assessedCheckOk, true);
     const after = read();
-    correct();
+    await correct();
     assert.deepEqual(read(), after, "repeated corrections are idempotent");
   }
 
@@ -134,13 +134,13 @@ try {
     ["owner", "Not in English", "missing-report", 404]
   ]) {
     write(fixture());
-    store.getAppStateForUser("owner");
+    await store.getAppStateForUser("owner");
     const before = read();
-    assert.throws(() => correct(actor, reason, target), error => error.status === status);
+    await assert.rejects(() => correct(actor, reason, target), error => error.status === status);
     assert.deepEqual(read(), before, "invalid or unauthorized corrections preserve stored decisions");
   }
   write(fixture());
-  correct("admin-root");
+  await correct("admin-root");
   assert.equal(read().events[0].actorId, "admin-root", "administrators can repair excluded reports");
 
   const blindFixture = fixture();
@@ -150,13 +150,13 @@ try {
   blindFixture.decisions.find(d => d.id === "invalid-exclusion").exclusionReasonId = "Not in English";
   blindFixture.decisions.find(d => d.id === "valid-exclusion").exclusionReasonId = "Not in Eglish";
   write(blindFixture);
-  const blindBefore = store.getAppStateForUser("owner");
+  const blindBefore = await store.getAppStateForUser("owner");
   const blindReportBefore = blindBefore.reports.find(r => r.id === reportId);
   assert.equal(blindBefore.decisions.length, 0, "blind owners do not see peer votes");
   assert.equal(blindReportBefore.fullTextExclusionReasonId, "Not in English");
   assert.equal(blindReportBefore.fullTextExclusionReasonNeedsCorrection, true, "aggregate flag exposes the repair without exposing the hidden reason");
   assert.ok(!JSON.stringify(blindReportBefore).includes("Not in Eglish"));
-  const blindAfter = correct();
+  const blindAfter = await correct();
   const blindReportAfter = blindAfter.reports.find(r => r.id === reportId);
   assert.equal(blindAfter.decisions.length, 0);
   assert.equal(blindReportAfter.fullTextExclusionReasonNeedsCorrection, false);
@@ -170,18 +170,17 @@ try {
   let revision = 1;
   let attempts = 0;
   const operations = [];
-  childProcess.execFileSync = (_command, args, options) => {
-    const action = args[1];
+  postgresState.runPostgresStateIo = async (action, payload) => {
     operations.push(action);
-    if (action === "read-screening-state") return JSON.stringify({ state: databaseState, revision: String(revision) });
+    if (action === "read-screening-state") return structuredClone({ state: databaseState, revision: String(revision) });
     assert.equal(action, "write-screening-patch", "corrections never overwrite the whole database");
-    const mutation = JSON.parse(options.input);
+    const mutation = JSON.parse(JSON.stringify(payload));
     attempts += 1;
     if (attempts === 1) {
       databaseState.projects[0].description = "Concurrent project edit";
       databaseState.decisions.push(vote("unrelated-history", "included-study", "reviewer-a", "full_text", "exclude", { isCurrent: false }));
       revision += 1;
-      return JSON.stringify({ updated: false });
+      return { updated: false };
     }
     assert.equal(mutation.revision, String(revision));
     assert.equal(mutation.changes.decisions.upserts.length, 2, "patch only supersedes and replaces the invalid reason");
@@ -199,9 +198,9 @@ try {
     }
     if (mutation.project) databaseState.projects[0] = mutation.project;
     databaseState.events.unshift(...mutation.events);
-    return JSON.stringify({ updated: true });
+    return { updated: true };
   };
-  correct();
+  await correct();
   assert.equal(attempts, 2);
   assert.equal(databaseState.projects[0].description, "Concurrent project edit");
   assert.ok(databaseState.decisions.some(d => d.id === "unrelated-history"));
@@ -211,16 +210,16 @@ try {
 
   databaseState = fixture();
   attempts = 0;
-  childProcess.execFileSync = (_command, args) => {
-    if (args[1] === "read-screening-state") return JSON.stringify({ state: databaseState, revision: String(revision) });
-    assert.equal(args[1], "write-screening-patch");
+  postgresState.runPostgresStateIo = async (action) => {
+    if (action === "read-screening-state") return structuredClone({ state: databaseState, revision: String(revision) });
+    assert.equal(action, "write-screening-patch");
     attempts += 1;
     databaseState.projects[0].ownerId = "reviewer-b";
     databaseState.projects[0].ownerIds = ["reviewer-b"];
     revision += 1;
-    return JSON.stringify({ updated: false });
+    return { updated: false };
   };
-  assert.throws(() => correct(), error => error.status === 403, "owner permission is rechecked after a concurrent ownership change");
+  await assert.rejects(() => correct(), error => error.status === 403, "owner permission is rechecked after a concurrent ownership change");
   assert.equal(attempts, 1);
   assert.equal(databaseState.decisions.find(d => d.id === "invalid-exclusion").isCurrent, true);
   assert.equal(databaseState.events.length, 0);
@@ -228,7 +227,6 @@ try {
   console.log("Full-text exclusion reason corrections passed: immutable history, valid peer votes, roles, unchanged workflow, and concurrent persistence.");
 } finally {
   Module._resolveFilename = originalResolve;
-  childProcess.execFileSync = originalExec;
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);
   fs.rmSync(temp, { recursive: true, force: true });

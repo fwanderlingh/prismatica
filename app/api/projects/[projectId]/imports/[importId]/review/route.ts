@@ -16,7 +16,7 @@ export async function POST(request: Request, context: { params: Promise<{ projec
       }
     }
     return jsonOk(
-      markImportBatchReviewedForUser(userId, projectId, importId, {
+      await markImportBatchReviewedForUser(userId, projectId, importId, {
         sourceName: typeof body.sourceName === "string" ? body.sourceName : undefined,
         filename: typeof body.filename === "string" ? body.filename : undefined
       })

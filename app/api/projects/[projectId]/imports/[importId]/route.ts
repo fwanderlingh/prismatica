@@ -7,7 +7,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ proje
     const { projectId, importId } = await context.params;
     const body = await readJsonBody(request);
     return jsonOk(
-      updateImportBatchForUser(userId, projectId, importId, {
+      await updateImportBatchForUser(userId, projectId, importId, {
         sourceName: String(body.sourceName ?? ""),
         filename: String(body.filename ?? "")
       })
@@ -21,7 +21,7 @@ export async function DELETE(_request: Request, context: { params: Promise<{ pro
   try {
     const userId = await requireSessionUserId();
     const { projectId, importId } = await context.params;
-    return jsonOk(deleteImportBatchForUser(userId, projectId, importId));
+    return jsonOk(await deleteImportBatchForUser(userId, projectId, importId));
   } catch (error) {
     return jsonError(error);
   }

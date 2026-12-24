@@ -5,7 +5,7 @@ export async function DELETE(_request: Request, context: { params: Promise<{ pro
   try {
     const sessionUserId = await requireSessionUserId();
     const { projectId, userId } = await context.params;
-    return jsonOk(removeProjectMemberForUser(sessionUserId, projectId, userId));
+    return jsonOk(await removeProjectMemberForUser(sessionUserId, projectId, userId));
   } catch (error) {
     return jsonError(error);
   }

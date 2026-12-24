@@ -5,7 +5,7 @@ export async function POST(request: Request) {
   try {
     const userId = await requireSessionUserId();
     const body = await readJsonBody(request);
-    return jsonOk(createProjectForUser(userId, body));
+    return jsonOk(await createProjectForUser(userId, body));
   } catch (error) {
     return jsonError(error);
   }

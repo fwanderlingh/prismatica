@@ -6,7 +6,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ proje
     const userId = await requireSessionUserId();
     const { projectId, reportId } = await context.params;
     const body = await readJsonBody(request);
-    return jsonOk(correctFullTextExclusionReasonForUser(
+    return jsonOk(await correctFullTextExclusionReasonForUser(
       userId, projectId, reportId,
       typeof body.exclusionReasonId === "string" ? body.exclusionReasonId : ""
     ));

@@ -9,7 +9,7 @@ export async function POST(
   try {
     const adminUserId = await requireSessionUserId();
     const { userId } = await context.params;
-    const payload = adminResetPasswordForUser(adminUserId, userId);
+    const payload = await adminResetPasswordForUser(adminUserId, userId);
     await syncUserByIdToPostgres(userId);
     return jsonOk(payload);
   } catch (error) {

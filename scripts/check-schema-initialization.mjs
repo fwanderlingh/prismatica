@@ -20,11 +20,12 @@ async function checkDatabase(database) {
   const connectionString = `postgresql://schema-test@localhost/${database}?host=${encodeURIComponent(temp)}`;
   const env = { ...local, DATABASE_URL: connectionString, PRISMATICA_STORAGE_MODE: 'postgres' };
   const initialize = () => execute(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root, env });
-  const bridge = (action, data) => {
-    const output = execFileSync(process.execPath, ['scripts/postgres-state-io.mjs', action], {
-      cwd: root, env, input: JSON.stringify(data), encoding: 'utf8', stdio: 'pipe'
-    });
-    return JSON.parse(output || 'null');
+  // The standalone command exercises the same queries as the application.
+  const cli = async (action, data) => {
+    const command = execute(process.execPath, ['scripts/postgres-state-io.mjs', action], { cwd: root, env });
+    command.child.stdin.end(JSON.stringify(data));
+    const { stdout } = await command;
+    return JSON.parse(stdout || 'null');
   };
   const client = new Client({ connectionString });
   await client.connect();
@@ -32,8 +33,8 @@ async function checkDatabase(database) {
     if (database === 'postgres') {
       await client.query('CREATE DATABASE legacy');
       // Requests against an unprovisioned database must not silently create tables.
-      assert.throws(() => bridge('read-auth-config'));
-      assert.throws(() => bridge('read-session-account', { userId: 'absent', excludedUserIds: [] }));
+      await assert.rejects(cli('read-auth-config'));
+      await assert.rejects(cli('read-session-account', { userId: 'absent', excludedUserIds: [] }));
       const tables = await client.query("SELECT to_regclass('app_users') AS users, to_regclass('auth_settings') AS settings");
       assert.deepEqual(tables.rows[0], { users: null, settings: null });
       // Fail after creating the operational tables and verify that neither
@@ -94,7 +95,7 @@ async function checkDatabase(database) {
     await initialize();
     assert.deepEqual((await migrations()).rows, applied.rows, 'restarting must not reapply any migrations');
     if (database === 'legacy') {
-      const state = bridge('read');
+      const state = await cli('read');
       assert.equal(state.authSettings.registrationEnabled, false);
       assert.equal(state.authSettings.transactionalEmailEnabled, false);
       assert.equal(state.users[0].name, 'Original');
@@ -118,26 +119,26 @@ async function checkDatabase(database) {
       id: 'study', projectId: project.id, title: 'Study', abstract: 'Abstract', journal: 'Journal',
       year: 2026, doi: '', source: 'Test', stage: 'title_abstract'
     };
-    assert.equal(bridge('write', { users: [user], projects: [project], studies: [study] }).updated, true);
+    assert.equal((await cli('write', { users: [user], projects: [project], studies: [study] })).updated, true);
 
     // Keep an unrelated reader active during the exact paths that once blocked
-    // on review_studies. The bridge opens a separate connection for each call.
+    // on review_studies. The CLI opens a separate connection for each call.
     await client.query('BEGIN; LOCK TABLE review_studies IN ACCESS SHARE MODE');
     const viewer = { userId: user.id, excludedUserIds: [] };
-    assert.equal(bridge('read-auth-config').registrationEnabled, true);
-    assert.equal(bridge('read-login-account', { email: user.email, excludedUserIds: [] }).account.id, user.id);
-    assert.equal(bridge('read-session-account', viewer).account.isAdmin, true);
-    assert.equal(bridge('read-workspace-state', viewer).state.studies[0].title, study.title);
-    assert.equal(bridge('read-import-state', { projectId: project.id }).state.projects[0].id, project.id);
-    const { state, revision } = bridge('read-screening-state', { projectId: project.id });
+    assert.equal((await cli('read-auth-config')).registrationEnabled, true);
+    assert.equal((await cli('read-login-account', { email: user.email, excludedUserIds: [] })).account.id, user.id);
+    assert.equal((await cli('read-session-account', viewer)).account.isAdmin, true);
+    assert.equal((await cli('read-workspace-state', viewer)).state.studies[0].title, study.title);
+    assert.equal((await cli('read-import-state', { projectId: project.id })).state.projects[0].id, project.id);
+    const { state, revision } = await cli('read-screening-state', { projectId: project.id });
     assert.equal(state.studies[0].id, study.id);
     const checkout = { projectId: project.id, userId: user.id, studyId: study.id, stage: study.stage };
     const decision = { id: 'vote', ...checkout, decisionValue: 'include', isCurrent: true };
-    assert.equal(bridge('write-screening-patch', {
+    assert.equal((await cli('write-screening-patch', {
       userId: user.id, projectId: project.id, revision, screeningCheckouts: [checkout],
       changes: { decisions: { upserts: [decision], deleteIds: [] } }
-    }).updated, true);
-    const saved = bridge('read');
+    })).updated, true);
+    const saved = await cli('read');
     assert.deepEqual(saved.screeningCheckouts, [checkout]);
     assert.deepEqual(saved.decisions, [decision]);
     await client.query('COMMIT');

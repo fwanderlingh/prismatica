@@ -6,7 +6,7 @@ export async function POST(request: Request) {
     const userId = await requireSessionUserId();
     const body = await readJsonBody(request);
     return jsonOk(
-      undoScreeningDecisionForUser(userId, {
+      await undoScreeningDecisionForUser(userId, {
         projectId: String(body.projectId ?? ""),
         studyId: String(body.studyId ?? ""),
         previousDecisionId: typeof body.previousDecisionId === "string" ? body.previousDecisionId : undefined

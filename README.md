@@ -186,7 +186,8 @@ reserved by other reviewers. The project overview continues to list conflicts.
 Core modules:
 
 - `lib/serverStore.ts`: persistence, business logic, and workflow mutations
-- `scripts/postgres-state-io.mjs`: PostgreSQL read/write adapter for full app state
+- `lib/postgresState.ts` manages the asynchronous PostgreSQL connection pool for state operations.
+- `lib/postgresQueries.mjs` contains queries and transactions shared by the app, MinIO backfill and the standalone `scripts/postgres-state-io.mjs` command.
 - `lib/postgresUsersSync.ts`: incremental PostgreSQL sync for users and auth/checkout settings
 - `lib/serverAuth.ts`: session and cookie handling
 - `lib/serverRoute.ts`: route helpers (auth, JSON, file responses)
@@ -247,9 +248,16 @@ and only the names, titles, avatars, and IDs of current teammates. Former
 members' votes and extraction work remain part of the review. New account
 IDs are random. Existing IDs are unchanged and may contain email-derived text.
 
-If the workspace fails to load, **Retry** reopens the same URL. Expired
-sessions return to sign-in. Run `npm run check:workspace` with PostgreSQL
-tools installed to test account visibility and recovery from loading failures.
+Successful `POST /api/auth/login` and registrations that sign the user in
+set the session cookie and return only `{ currentUser }`. When registration
+requires email confirmation, the response contains `{ verificationRequired,
+message }` and the user signs in after confirming their address.
+
+The browser loads reviews separately with `GET /api/app-state`. If loading
+fails, **Retry** repeats that request without resubmitting credentials or
+losing the intended destination. Expired sessions return to sign-in.
+Run `npm run check:workspace` and `npm run check:email` with PostgreSQL tools
+installed to test the two requests, account visibility and error recovery.
 
 A separate administrator account is seeded on startup by default:
 
@@ -493,6 +501,18 @@ blocked.
 
 #### Workspace storage
 
+PostgreSQL requests reuse a pool of up to 10 connections per Node.js process.
+The pool opens connections on demand and closes idle connections after 30 seconds.
+Each transaction stays on one connection until it commits or rolls back. Budget
+separately for the existing profile, PDF cleanup, maintenance, presence and visit
+counter pools when running multiple application processes.
+
+The pool uses the existing `DATABASE_URL`. Deploy with `npm run build` and
+`npm run start` as usual. This change requires no additional migration or service.
+Run `npm run check:workspace` with PostgreSQL tools installed to verify connection
+reuse, simultaneous first logins, rollback and session checks during a blocked
+workspace read in a disposable cluster.
+
 Behavior:
 
 - Prismatica persists users, auth settings, projects, imports, studies, reports, decisions, extraction state, events, and dedup candidates in PostgreSQL relational tables.
@@ -506,13 +526,15 @@ Behavior:
   optional user sync. Run `npm run check:profile` with PostgreSQL tools
   installed to test isolated writes and concurrent edits in a temporary
   cluster. Run `npm run check:palette` to check the profile form and cookies.
-- PostgreSQL session checks and login read only the relevant account's
-  authentication data. Login and workspace loading retrieve only accessible
-  reviews (all reviews for administrators), without other users' password
-  hashes or account tokens. Legacy bootstrap and import migration may still
-  require a full-state read; many mutations still use full-state reads and
-  writes. Keep application logs and backups private; never paste state
-  snapshots or unredacted subprocess errors into support requests.
+- PostgreSQL login looks up the submitted account and rechecks it after
+  password verification. The cookie uses the session version authenticated
+  by that check. Registration, verification and password recovery update
+  individual accounts. A one-time import from an existing JSON file or
+  legacy database snapshot can still load the full state.
+- The workspace contains accessible reviews (all reviews for administrators)
+  and excludes other users' password hashes and account tokens. Some review
+  mutations still read or write the full state. Keep application logs and
+  backups private and omit sensitive details from support requests.
 
 
 ## Network Access Patterns

@@ -50,14 +50,15 @@ function decodeSession(token: string): SessionPayload | null {
 
 export async function getSessionUserId() {
   const cookieStore = await cookies();
-  return getSessionUserFromToken(cookieStore.get(sessionCookieName)?.value)?.id ?? null;
+  const user = await getSessionUserFromToken(cookieStore.get(sessionCookieName)?.value);
+  return user?.id ?? null;
 }
 
-export function getSessionUserFromToken(token: string | undefined) {
+export async function getSessionUserFromToken(token: string | undefined) {
   if (!token) return null;
   const session = decodeSession(token);
   if (!session) return null;
-  const state = getUserSessionState(session.userId);
+  const state = await getUserSessionState(session.userId);
   return state && state.version === (session.version ?? "") ? { id: session.userId, isAdmin: state.isAdmin } : null;
 }
 
@@ -68,11 +69,13 @@ export async function getSessionPresenceKey() {
   return token && decodeSession(token) ? crypto.createHash("sha256").update(token).digest("hex") : null;
 }
 
-export async function setSessionCookie(userId: string) {
-  const state = getUserSessionState(userId);
-  if (!state) throw new Error("Cannot create a session for this account.");
+export async function setSessionCookie(userId: string, authenticatedVersion?: string) {
+  // Sign the version that was authenticated. A concurrent password reset must
+  // invalidate this login, even if it happens just before the cookie is issued.
+  const version = authenticatedVersion ?? (await getUserSessionState(userId))?.version;
+  if (version === undefined) throw new Error("Cannot create a session for this account.");
   const cookieStore = await cookies();
-  cookieStore.set(sessionCookieName, encodeSession({ userId, version: state.version, expiresAt: Date.now() + sessionMaxAgeSeconds * 1000 }), {
+  cookieStore.set(sessionCookieName, encodeSession({ userId, version, expiresAt: Date.now() + sessionMaxAgeSeconds * 1000 }), {
     httpOnly: true,
     maxAge: sessionMaxAgeSeconds,
     path: "/",

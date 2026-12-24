@@ -16,8 +16,8 @@ const effects = body.filter(node => node.expression?.callee?.name === "useEffect
 const helpers = ["ApiRequestError", "apiRequest", "getErrorMessage", "normalizePathname", "isWorkspacePayload"];
 const code = babel.core().transformSync([
   ...top.filter(node => helpers.includes(node.id?.name)).map(text),
+  ...body.filter(node => ["requestWorkspace", "startAuthenticatedSession", "applyAppState", "handleLogin", "handleRegistration"].includes(node.id?.name)).map(text),
   "function render() {",
-  ...body.filter(node => ["retryWorkspace", "applyAppState"].includes(node.id?.name)).map(text),
   text(effects.find(node => text(node).includes("loadServerSession()"))),
   text(effects.find(node => text(node).includes("applyPostAuthRedirect()"))),
   text(body.find(node => node.type === "IfStatement" && text(node).includes("authLoadingPanel"))),
@@ -36,19 +36,39 @@ const workspace = {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 function harness(responses, pathname = "/projects/review/screen/title-abstract") {
   let slot = 0;
-  const slots = [], requests = [], redirects = [], applied = [], authChanges = [];
+  const slots = [], requests = [], redirects = [], applied = [], authChanges = [], submissions = [];
   const scope = {
     React, Headers, Error, LoadProgress: () => null, BRAND_LOGO_ALT: "", BRAND_NAME: "", BRAND_TAGLINE: "",
     currentUser: { isAdmin: false }, isAuthenticated: false, isAuthResolved: false, workspaceProgress: {},
     workspaceAttempt: 0, workspaceLoadFailed: false, pendingRouteLabel: "", pathname,
+    loginEmail: user.email, loginPassword: "test-password", pendingAuthAction: null,
+    authSettings: { registrationEnabled: true }, captchaChallenge: { token: "captcha" },
+    registerForm: { name: "Reviewer", email: user.email, organization: "Org", password: "test-password", captchaAnswer: "2" },
     routeSearch: "tab=open", requestedProjectId: pathname === "/sign-in" ? null : "review",
     window: { location: { pathname, replace: target => redirects.push(target) } },
     router: { replace: target => redirects.push(target) },
-    async fetch(url) { requests.push(url); return responses.shift()(); },
+    async fetch(url, init) {
+      requests.push(url);
+      if (init?.method === "POST") submissions.push({ url, body: JSON.parse(init.body) });
+      return responses.shift()();
+    },
     async loadAuthConfig() { requests.push("/api/auth/config"); },
-    ...Object.fromEntries(["setReviewSettings", "setReviewSettingsForm", "setUsers", "setProjects", "setImports",
+    applyPostAuthRedirect() { redirects.push("post-auth"); },
+    blurActiveFormControl() {},
+    switchAuthMode(mode) { scope.authMode = mode; },
+    clearLoginPassword() { scope.loginPassword = ""; },
+    resetRegisterForm() { scope.registerForm = { password: "" }; },
+    clearRegisterCaptcha() { scope.registerForm.captchaAnswer = ""; },
+    resetNewProjectForm() {},
+    setTemporaryPasswordNotices() {},
+    setAuthNotice(notice) { scope.authNotice = notice; },
+    setLoginError(error) { scope.loginError = error; },
+    setPendingAuthAction(action) { scope.pendingAuthAction = action; },
+    setUsers(users) { scope.users = users; },
+    setCurrentUserId(id) { scope.currentUserId = id; },
+    ...Object.fromEntries(["setReviewSettings", "setReviewSettingsForm", "setProjects", "setImports",
       "setStudies", "setReports", "setExtractionTemplates", "setExtractionResponses", "setExtractionConsensus",
-      "setDecisions", "setServerWorkflowConflicts", "setEvents", "setDedupCandidates", "setCurrentUserId",
+      "setDecisions", "setServerWorkflowConflicts", "setEvents", "setDedupCandidates",
       "setSelectedProjectId"].map(name => [name, () => {}])),
     setAuthSettings(settings) { applied.push(settings); },
     syncNewProjectUserContext(profile) { scope.currentUser = profile; },
@@ -68,7 +88,7 @@ function harness(responses, pathname = "/projects/review/screen/title-abstract")
   vm.runInNewContext(code, scope);
   const render = () => { slot = 0; return scope.render(); };
   render();
-  return { scope, requests, redirects, applied, authChanges, render, unmount: () => slots.forEach(slot => slot.cleanup?.()) };
+  return { scope, requests, redirects, applied, authChanges, submissions, render, unmount: () => slots.forEach(slot => slot.cleanup?.()) };
 }
 
 function findButton(node) {
@@ -115,6 +135,62 @@ assert.deepEqual(expired.requests, ["/api/app-state", "/api/auth/config"]);
 assert.deepEqual(expired.authChanges, [false]);
 assert.deepEqual(expired.redirects, ["/sign-in?redirect=" + encodeURIComponent(expired.scope.pathname + "?tab=open")]);
 
+const signedOut = () => Response.json({ error: "Sign in" }, { status: 401 });
+const event = { preventDefault() {} };
+for (const [action, endpoint] of [["handleLogin", "/api/auth/login"], ["handleRegistration", "/api/auth/register"]]) {
+  const test = harness([
+    signedOut, () => Response.json({ currentUser: user }),
+    () => Response.json({ error: "Database unavailable" }, { status: 500 }), () => Response.json(workspace)
+  ], "/sign-in");
+  await settle();
+  assert.equal(test.render(), null, "signed-out visitors can use the authentication form");
+  test.scope.users = [{ id: "previous-account" }];
+  await test.scope[action](event);
+  assert.equal(test.scope.loginError, "");
+  assert.equal(test.scope.loginPassword, "");
+  assert.equal(test.scope.registerForm.password, "");
+  assert.equal(test.scope.isAuthenticated, true);
+  assert.equal(test.scope.isAuthResolved, false, "wait for the workspace before navigating");
+  assert.deepEqual(Array.from(test.scope.users), [user], "the previous account is no longer active");
+  assert.equal(test.scope.currentUserId, user.id);
+  assert.deepEqual(test.applied, [], "the session response contains no workspace");
+  assert.ok(test.render(), "present the loading panel after signing in");
+  assert.deepEqual(test.requests, ["/api/app-state", "/api/auth/config", endpoint, "/api/app-state"]);
+  await settle();
+  const retry = findButton(test.render());
+  assert.ok(retry, "a workspace failure after successful authentication must offer a retry");
+  assert.equal(test.scope.isAuthenticated, true);
+  assert.equal(test.scope.loginError, "");
+  assert.deepEqual(test.redirects, [], "do not redirect until the workspace is ready");
+  retry.props.onClick();
+  test.render();
+  await settle();
+  test.render();
+  assert.deepEqual(test.redirects, ["post-auth"]);
+  assert.deepEqual(test.applied, [workspace.authSettings]);
+  assert.deepEqual(test.requests, ["/api/app-state", "/api/auth/config", endpoint, "/api/app-state", "/api/app-state"]);
+  assert.equal(test.submissions.length, 1, "retry must never submit passwords or registration a second time");
+}
+
+const verification = harness([signedOut, () => Response.json({ verificationRequired: true, message: "Verify your address." })], "/sign-in");
+await settle();
+verification.render();
+await verification.scope.handleRegistration(event);
+verification.render();
+assert.equal(verification.scope.authNotice, "Verify your address.");
+assert.equal(verification.scope.registerForm.password, "");
+assert.equal(verification.scope.isAuthenticated, false);
+assert.deepEqual(verification.requests, ["/api/app-state", "/api/auth/config", "/api/auth/register"]);
+
+const denied = harness([signedOut, () => Response.json({ error: "Incorrect credentials" }, { status: 401 })], "/sign-in");
+await settle();
+denied.render();
+await denied.scope.handleLogin(event);
+denied.render();
+assert.equal(denied.scope.loginError, "Incorrect credentials");
+assert.equal(denied.scope.isAuthenticated, false);
+assert.deepEqual(denied.requests, ["/api/app-state", "/api/auth/config", "/api/auth/login"]);
+
 const maintenance = () => Response.json({ maintenance: true, error: "Maintenance" }, { status: 503 });
 const blocked = harness([maintenance]);
 const adminLogin = harness([maintenance], "/sign-in");
@@ -134,4 +210,4 @@ await settle();
 assert.deepEqual(abandoned.applied, []);
 assert.deepEqual(abandoned.authChanges, []);
 assert.equal(abandoned.scope.isAuthResolved, false);
-console.log("Workspace recovery checks passed for transport errors, invalid payloads, retry, expired sessions, maintenance and unmount.");
+console.log("Workspace checks passed for sign-in, registration, verification, retry, expired sessions, maintenance and unmount.");

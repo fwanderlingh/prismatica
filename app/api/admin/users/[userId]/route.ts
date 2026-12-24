@@ -7,7 +7,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ userI
     const adminUserId = await requireSessionUserId();
     const { userId } = await context.params;
     const body = await readJsonBody(request);
-    const payload = adminSetUserRoleForUser(adminUserId, userId, body?.isAdmin);
+    const payload = await adminSetUserRoleForUser(adminUserId, userId, body?.isAdmin);
     await syncUserByIdToPostgres(userId);
     return jsonOk(payload);
   } catch (error) {
@@ -22,7 +22,7 @@ export async function DELETE(
   try {
     const adminUserId = await requireSessionUserId();
     const { userId } = await context.params;
-    const payload = adminDeleteUserForUser(adminUserId, userId);
+    const payload = await adminDeleteUserForUser(adminUserId, userId);
     await deleteUserByIdFromPostgres(userId);
     return jsonOk(payload);
   } catch (error) {

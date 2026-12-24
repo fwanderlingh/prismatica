@@ -19,6 +19,8 @@ export type DecisionActionPayload = {
   previousDecisionId?: string;
 };
 
+export type AuthSessionPayload = Pick<AppStatePayload, "currentUser">;
+
 export type ProfileUpdatePayload = {
   currentUser: AppUser;
 };

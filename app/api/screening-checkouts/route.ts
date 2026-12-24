@@ -6,7 +6,7 @@ export async function POST(request: Request) {
     const userId = await requireSessionUserId();
     const body = await readJsonBody(request);
     return jsonOk(
-      updateScreeningCheckoutForUser(userId, {
+      await updateScreeningCheckoutForUser(userId, {
         projectId: String(body.projectId ?? ""),
         studyId: String(body.studyId ?? ""),
         reportId: String(body.reportId ?? ""),

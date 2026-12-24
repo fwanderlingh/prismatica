@@ -10,7 +10,7 @@ export async function PATCH(
     const { projectId, importId, studyId } = await context.params;
     const body = await readJsonBody(request);
     return jsonOk(
-      updateImportStudyForUser(userId, projectId, importId, studyId, {
+      await updateImportStudyForUser(userId, projectId, importId, studyId, {
         title: String(body.title ?? ""),
         abstract: String(body.abstract ?? ""),
         authors: Array.isArray(body.authors) ? body.authors.map(String) : String(body.authors ?? ""),
@@ -32,7 +32,7 @@ export async function DELETE(
   try {
     const userId = await requireSessionUserId();
     const { projectId, importId, studyId } = await context.params;
-    return jsonOk(deleteImportStudyForUser(userId, projectId, importId, studyId));
+    return jsonOk(await deleteImportStudyForUser(userId, projectId, importId, studyId));
   } catch (error) {
     return jsonError(error);
   }
@@ -45,7 +45,7 @@ export async function POST(
   try {
     const userId = await requireSessionUserId();
     const { projectId, importId, studyId } = await context.params;
-    return jsonOk(markImportStudyReviewedForUser(userId, projectId, importId, studyId));
+    return jsonOk(await markImportStudyReviewedForUser(userId, projectId, importId, studyId));
   } catch (error) {
     return jsonError(error);
   }

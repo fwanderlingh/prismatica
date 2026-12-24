@@ -24,7 +24,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ proje
     const { projectId, reportId } = await context.params;
     const body = await readJsonBody(request);
     return jsonOk(
-      updateReportForUser(userId, projectId, reportId, {
+      await updateReportForUser(userId, projectId, reportId, {
         retrievalStatus: body.retrievalStatus as Report["retrievalStatus"],
         decisionValue: body.decisionValue as DecisionValue,
         exclusionReasonId: typeof body.exclusionReasonId === "string" ? body.exclusionReasonId : undefined,

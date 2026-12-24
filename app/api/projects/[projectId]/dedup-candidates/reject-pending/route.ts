@@ -5,7 +5,7 @@ export async function POST(_request: Request, context: { params: Promise<{ proje
   try {
     const userId = await requireSessionUserId();
     const { projectId } = await context.params;
-    return jsonOk(rejectPendingDedupCandidatesForUser(userId, projectId));
+    return jsonOk(await rejectPendingDedupCandidatesForUser(userId, projectId));
   } catch (error) {
     return jsonError(error);
   }

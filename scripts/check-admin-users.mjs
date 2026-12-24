@@ -1,19 +1,18 @@
+import { writeUserRoleMutation } from "../lib/postgresQueries.mjs";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
-const childProcess = require('node:child_process');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'prismatica-admin-users-'));
 const originalResolve = Module._resolveFilename;
 const originalLoad = Module._load;
-const originalExec = childProcess.execFileSync;
 const originalEnv = { ...process.env };
 try {
   const out = path.join(temp, 'out');
@@ -23,7 +22,7 @@ try {
     skipLibCheck: true, noEmitOnError: true, types: ['node', 'react'], typeRoots: [path.join(root, 'node_modules/@types')],
     rootDir: root, outDir: out, paths: { '@/*': [path.join(root, '*')] }
   }, files: [path.join(root, 'lib/serverStore.ts'), path.join(root, 'components/review-sections/registered-users-section.tsx')] }));
-  originalExec(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
+  execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
   Module._resolveFilename = function (request, parent, ...args) {
     if (request.startsWith('@/')) request = path.join(out, request.slice(2));
     return originalResolve.call(this, request, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, 'node_modules')] }, ...args);
@@ -41,45 +40,45 @@ try {
   const fixture = () => ({ version: 1, users: [admin, reviewer], projects: [project], studies: [], reports: [], imports: [], decisions: [], events: [], dedupCandidates: [] });
   const save = state => fs.writeFileSync(process.env.PRISMATICA_DATA_FILE, JSON.stringify(state));
   save(fixture());
-  assert.throws(() => store.adminSetUserRoleForUser('unknown', reviewer.id, true), error => error.status === 401);
-  assert.throws(() => store.adminSetUserRoleForUser(reviewer.id, reviewer.id, true), error => error.status === 403);
-  assert.throws(() => store.adminSetUserRoleForUser(admin.id, 'missing', true), error => error.status === 404);
+  await assert.rejects(() => store.adminSetUserRoleForUser('unknown', reviewer.id, true), error => error.status === 401);
+  await assert.rejects(() => store.adminSetUserRoleForUser(reviewer.id, reviewer.id, true), error => error.status === 403);
+  await assert.rejects(() => store.adminSetUserRoleForUser(admin.id, 'missing', true), error => error.status === 404);
   for (const bad of [undefined, null, 'true', 1, {}]) {
-    assert.throws(() => store.adminSetUserRoleForUser(admin.id, reviewer.id, bad), /true or false/);
+    await assert.rejects(() => store.adminSetUserRoleForUser(admin.id, reviewer.id, bad), /true or false/);
   }
-  assert.throws(() => store.adminSetUserRoleForUser(admin.id, admin.id, false), /last administrator/);
-  const initialSession = store.getUserSessionState(reviewer.id).version;
-  let result = store.adminSetUserRoleForUser(admin.id, reviewer.id, true);
+  await assert.rejects(() => store.adminSetUserRoleForUser(admin.id, admin.id, false), /last administrator/);
+  const initialSession = (await store.getUserSessionState(reviewer.id)).version;
+  let result = await store.adminSetUserRoleForUser(admin.id, reviewer.id, true);
   assert.equal(result.users.find(user => user.id === reviewer.id).isAdmin, true);
-  const promotedSession = store.getUserSessionState(reviewer.id).version;
+  const promotedSession = (await store.getUserSessionState(reviewer.id)).version;
   assert.notEqual(promotedSession, initialSession);
-  assert.throws(() => store.adminSetUserRoleForUser(admin.id, admin.id, false), /another administrator/);
-  store.adminSetUserRoleForUser(admin.id, reviewer.id, true);
-  assert.equal(store.getUserSessionState(reviewer.id).version, promotedSession, 'No-op changes preserve sessions');
-  store.adminSetUserRoleForUser(reviewer.id, admin.id, false);
-  result = store.getAppStateForUser(reviewer.id);
+  await assert.rejects(() => store.adminSetUserRoleForUser(admin.id, admin.id, false), /another administrator/);
+  await store.adminSetUserRoleForUser(admin.id, reviewer.id, true);
+  assert.equal((await store.getUserSessionState(reviewer.id)).version, promotedSession, 'No-op changes preserve sessions');
+  await store.adminSetUserRoleForUser(reviewer.id, admin.id, false);
+  result = await store.getAppStateForUser(reviewer.id);
   assert.equal(result.users.find(user => user.id === admin.id).isAdmin, false, 'Bootstrap administrator stays revoked on reload');
   assert.equal(result.currentUser.id, reviewer.id, 'Promoted administrators keep their identity');
   assert.equal(result.projects.find(item => item.id === project.id).ownerId, reviewer.id, 'Review ownership survives reload');
-  assert.throws(() => store.adminSetUserRoleForUser(admin.id, reviewer.id, false), error => error.status === 403);
-  assert.throws(() => store.adminSetUserRoleForUser(reviewer.id, reviewer.id, false), /last administrator/);
-  store.adminSetUserRoleForUser(reviewer.id, admin.id, true);
-  store.adminSetUserRoleForUser(admin.id, reviewer.id, false);
-  assert.notEqual(store.getUserSessionState(reviewer.id).version, promotedSession);
+  await assert.rejects(() => store.adminSetUserRoleForUser(admin.id, reviewer.id, false), error => error.status === 403);
+  await assert.rejects(() => store.adminSetUserRoleForUser(reviewer.id, reviewer.id, false), /last administrator/);
+  await store.adminSetUserRoleForUser(reviewer.id, admin.id, true);
+  await store.adminSetUserRoleForUser(admin.id, reviewer.id, false);
+  assert.notEqual((await store.getUserSessionState(reviewer.id)).version, promotedSession);
   const state = JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, 'utf8'));
   state.users.reverse();
   save(state);
-  assert.equal(store.getAppStateForUser(admin.id).users.find(user => user.id === reviewer.id).isAdmin, false);
+  assert.equal((await store.getAppStateForUser(admin.id)).users.find(user => user.id === reviewer.id).isAdmin, false);
 
   // Invitation credentials must be independent across project owners, even when
   // a deployment still has the retired shared-password environment variable.
   const secondProject = { ...project, id: 'second-owned-review', ownerId: admin.id, ownerIds: [admin.id], memberIds: [] };
   save({ ...fixture(), projects: [project, secondProject] });
   process.env.PRISMATICA_INVITE_PASSWORD = 'legacy-shared-invitation-password';
-  const firstInvitation = store.inviteUserToProjectForUser(reviewer.id, project.id, {
+  const firstInvitation = await store.inviteUserToProjectForUser(reviewer.id, project.id, {
     name: 'First Invitee', email: 'first-invitee@example.test'
   });
-  const secondInvitation = store.inviteUserToProjectForUser(admin.id, secondProject.id, {
+  const secondInvitation = await store.inviteUserToProjectForUser(admin.id, secondProject.id, {
     name: 'Second Invitee', email: 'second-invitee@example.test'
   });
   for (const invitation of [firstInvitation, secondInvitation]) {
@@ -87,20 +86,21 @@ try {
     assert.notEqual(invitation.temporaryPassword, process.env.PRISMATICA_INVITE_PASSWORD, 'ignore the retired shared password');
   }
   assert.notEqual(firstInvitation.temporaryPassword, secondInvitation.temporaryPassword, 'new invitees receive independent credentials');
-  const firstLogin = store.loginUser('first-invitee@example.test', firstInvitation.temporaryPassword);
-  const secondLogin = store.loginUser('second-invitee@example.test', secondInvitation.temporaryPassword);
+  const firstLogin = await store.loginUser('first-invitee@example.test', firstInvitation.temporaryPassword);
+  const secondLogin = await store.loginUser('second-invitee@example.test', secondInvitation.temporaryPassword);
   assert.equal(firstLogin.currentUser.email, 'first-invitee@example.test');
-  assert.deepEqual(secondLogin.projects.map(item => item.id), [secondProject.id]);
-  assert.throws(() => store.loginUser('second-invitee@example.test', firstInvitation.temporaryPassword), /incorrect/i,
+  const secondWorkspace = await store.getAppStateForUser(secondLogin.currentUser.id);
+  assert.deepEqual(secondWorkspace.projects.map(item => item.id), [secondProject.id]);
+  await assert.rejects(() => store.loginUser('second-invitee@example.test', firstInvitation.temporaryPassword), /incorrect/i,
     'knowing one invitation password must not grant access to another project');
-  assert.throws(() => store.loginUser('first-invitee@example.test', secondInvitation.temporaryPassword), /incorrect/i);
-  assert.throws(() => store.inviteUserToProjectForUser(firstLogin.currentUser.id, project.id, {
+  await assert.rejects(() => store.loginUser('first-invitee@example.test', secondInvitation.temporaryPassword), /incorrect/i);
+  await assert.rejects(() => store.inviteUserToProjectForUser(firstLogin.currentUser.id, project.id, {
     name: 'Unauthorized Invitee', email: 'unauthorized@example.test'
   }), error => error.status === 403, 'only owners can invite');
 
   const beforeExistingInvitation = JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, 'utf8'))
     .users.find(user => user.id === secondLogin.currentUser.id);
-  const existingInvitation = store.inviteUserToProjectForUser(reviewer.id, project.id, {
+  const existingInvitation = await store.inviteUserToProjectForUser(reviewer.id, project.id, {
     name: 'Second Invitee', email: 'second-invitee@example.test'
   });
   assert.equal(existingInvitation.temporaryPassword, undefined, 'existing accounts do not disclose or generate a password');
@@ -108,37 +108,36 @@ try {
   const afterExistingInvitation = JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, 'utf8'))
     .users.find(user => user.id === secondLogin.currentUser.id);
   assert.deepEqual(afterExistingInvitation, beforeExistingInvitation, 'adding an existing account preserves its credentials');
-  assert.equal(store.loginUser('second-invitee@example.test', secondInvitation.temporaryPassword).currentUser.id, secondLogin.currentUser.id);
+  assert.equal((await store.loginUser('second-invitee@example.test', secondInvitation.temporaryPassword)).currentUser.id, secondLogin.currentUser.id);
   delete process.env.PRISMATICA_INVITE_PASSWORD;
-  const thirdInvitation = store.inviteUserToProjectForUser(reviewer.id, project.id, {
+  const thirdInvitation = await store.inviteUserToProjectForUser(reviewer.id, project.id, {
     name: 'Third Invitee', email: 'third-invitee@example.test'
   });
   assert.match(thirdInvitation.temporaryPassword, /^[A-Za-z0-9]{8}$/, 'use the same password format without legacy configuration');
   save(fixture());
 
-  // Exercise the dedicated PostgreSQL bridge without touching a real database.
-  let dbState = structuredClone(fixture());
+  // Exercise the dedicated PostgreSQL path without touching a real database.
+  const postgresState = require(path.join(out, 'lib/postgresState.js'));
+  const runPostgresStateIo = postgresState.runPostgresStateIo;
+  const dbState = structuredClone(fixture());
   let mutation;
-  childProcess.execFileSync = (_command, args, options) => {
-    if (args[1] === 'read') return JSON.stringify(dbState);
-    assert.equal(args[1], 'write-user-role', 'Role changes must not rewrite all review data');
-    mutation = JSON.parse(options.input);
+  postgresState.runPostgresStateIo = async (action, payload) => {
+    if (action === 'read') return structuredClone(dbState);
+    assert.equal(action, 'write-user-role', 'Role changes must not rewrite all review data');
+    mutation = payload;
     const user = dbState.users.find(user => user.id === mutation.targetUserId);
     user.isAdmin = mutation.isAdmin;
     user.emailAuth = { sessionVersion: mutation.sessionVersion };
-    return JSON.stringify({ changed: true });
+    return { changed: true };
   };
   process.env.PRISMATICA_STORAGE_MODE = 'postgres';
-  result = store.adminSetUserRoleForUser(admin.id, reviewer.id, true);
+  result = await store.adminSetUserRoleForUser(admin.id, reviewer.id, true);
   assert.equal(mutation.adminUserId, admin.id);
   assert.equal(result.users.find(user => user.id === reviewer.id).isAdmin, true);
-  childProcess.execFileSync = originalExec;
+  postgresState.runPostgresStateIo = runPostgresStateIo;
   process.env.PRISMATICA_STORAGE_MODE = 'file';
 
   // Run the actual transaction function against a client double.
-  const pgSource = fs.readFileSync(path.join(root, 'scripts/postgres-state-io.mjs'), 'utf8');
-  const context = {};
-  vm.runInNewContext(pgSource.slice(pgSource.indexOf('async function writeUserRoleMutation('), pgSource.indexOf('async function run()')) + '\nthis.changeRole = writeUserRoleMutation;', context);
   const sqlUsers = [{ id: admin.id, is_admin: true }, { id: reviewer.id, is_admin: false }];
   const queries = [];
   const client = { query: async (sql, params) => {
@@ -147,7 +146,7 @@ try {
     if (sql.startsWith('UPDATE')) sqlUsers.find(user => user.id === params[2]).is_admin = params[0];
     return { rows: [] };
   } };
-  const change = (actor, target, role) => context.changeRole(client, { adminUserId: actor, targetUserId: target, isAdmin: role, sessionVersion: 'new-session' });
+  const change = (actor, target, role) => writeUserRoleMutation(client, { adminUserId: actor, targetUserId: target, isAdmin: role, sessionVersion: 'new-session' });
   assert.equal((await change(reviewer.id, reviewer.id, true)).status, 403);
   assert.equal((await change(admin.id, admin.id, false)).status, 400);
   assert.equal((await change(admin.id, reviewer.id, true)).changed, true);
@@ -167,8 +166,8 @@ try {
       await clients[0].query('CREATE TABLE app_users (id text PRIMARY KEY, is_admin boolean NOT NULL, email_auth jsonb, updated_at timestamptz)');
       await clients[0].query("INSERT INTO app_users VALUES ('a', true, '{\"verificationRequired\":true}', NOW()), ('b', true, '{}', NOW())");
       const results = await Promise.all([
-        context.changeRole(clients[0], { adminUserId: 'a', targetUserId: 'b', isAdmin: false, sessionVersion: 'session-b' }),
-        context.changeRole(clients[1], { adminUserId: 'b', targetUserId: 'a', isAdmin: false, sessionVersion: 'session-a' })
+        writeUserRoleMutation(clients[0], { adminUserId: 'a', targetUserId: 'b', isAdmin: false, sessionVersion: 'session-b' }),
+        writeUserRoleMutation(clients[1], { adminUserId: 'b', targetUserId: 'a', isAdmin: false, sessionVersion: 'session-a' })
       ]);
       assert.equal(results.filter(result => result.changed).length, 1);
       assert.equal(results.filter(result => result.status === 403).length, 1);
@@ -225,7 +224,6 @@ try {
 } finally {
   Module._resolveFilename = originalResolve;
   Module._load = originalLoad;
-  childProcess.execFileSync = originalExec;
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);
   fs.rmSync(temp, { recursive: true, force: true });

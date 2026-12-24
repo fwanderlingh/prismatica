@@ -3,14 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Module, { createRequire } from "node:module";
-import childProcess from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readStudies } from "../lib/postgresQueries.mjs";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "prismatica-paper-comments-"));
 const originalResolve = Module._resolveFilename;
-const originalExec = childProcess.execFileSync;
 const originalEnv = { ...process.env };
 let passed = 0;
 async function check(name, test) {
@@ -32,7 +32,7 @@ try {
     "components/review-sections/screening-section.tsx", "components/review-sections/full-text-section.tsx",
     "components/review-sections/extraction-section.tsx"
   ].map(name => path.join(root, name)) }));
-  originalExec(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "-p", config], { stdio: "inherit" });
+  execFileSync(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "-p", config], { stdio: "inherit" });
   Module._resolveFilename = function (name, parent, ...args) {
     if (name.startsWith("@/")) name = path.join(out, name.slice(2));
     return originalResolve.call(this, name, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, "node_modules")] }, ...args);
@@ -43,6 +43,8 @@ try {
     PRISMATICA_ADMIN_EMAIL: "comments-admin@example.test", PRISMATICA_ADMIN_PASSWORD: "isolated-comments-password"
   });
   const store = require(path.join(out, "lib/serverStore.js"));
+  const postgresState = require(path.join(out, "lib/postgresState.js"));
+  const originalPostgresIo = postgresState.runPostgresStateIo;
   const data = require(path.join(out, "lib/prismaData.js"));
   const stamp = "2026-10-20T09:00:00.000Z";
   const projectId = "comment-project", studyId = "comment-paper", reportId = "comment-report";
@@ -79,19 +81,19 @@ try {
   });
   const write = state => fs.writeFileSync(process.env.PRISMATICA_DATA_FILE, JSON.stringify(state));
   const read = () => JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE, "utf8"));
-  const reset = (state = fixture()) => { write(state); store.getAppStateForUser("owner"); return read(); };
+  const reset = async (state = fixture()) => { write(state); await store.getAppStateForUser("owner"); return read(); };
   const study = state => state.studies.find(item => item.id === studyId);
   const comments = state => study(state).comments ?? [];
   const save = (actor, text, targetStudy = studyId, targetProject = projectId, extra = {}) =>
     store.updateStudyCommentForUser(actor, targetProject, targetStudy, { comment: text, ...extra });
 
-  await check("a reviewer creates and edits one persistent comment without changing votes or peer comments", () => {
+  await check("a reviewer creates and edits one persistent comment without changing votes or peer comments", async () => {
     const initial = fixture();
     study(initial).comments = [comment("reviewer-b", "Peer's existing comment")];
     initial.decisions = [vote("peer-vote", "reviewer-b", { note: "Private legacy vote note", exclusionReasonId: "Private vote reason" })];
-    const before = reset(initial);
+    const before = await reset(initial);
     const peerBefore = comments(before)[0];
-    let payload = save("reviewer-a", "  Screening comment\nwith a second line  ", studyId, projectId,
+    let payload = await save("reviewer-a", "  Screening comment\nwith a second line  ", studyId, projectId,
       { userId: "reviewer-b", userName: "Forged author", comments: [comment("owner", "Forged peer replacement")] });
     let own = comments(payload).find(item => item.userId === "reviewer-a");
     assert.equal(own.text, "Screening comment\nwith a second line");
@@ -101,7 +103,7 @@ try {
     assert.deepEqual(comments(read()), comments(payload));
     assert.deepEqual(read().decisions, before.decisions, "comments never create or modify a decision");
     const createdAt = own.createdAt;
-    payload = save("reviewer-a", "Edited during full-text review");
+    payload = await save("reviewer-a", "Edited during full-text review");
     own = comments(payload).find(item => item.userId === "reviewer-a");
     assert.equal(comments(payload).length, 2, "editing replaces the author's comment instead of duplicating it");
     assert.equal(own.createdAt, createdAt);
@@ -112,10 +114,10 @@ try {
     assert.equal(read().events[0].actorId, "reviewer-a");
   });
 
-  await check("comments remain shared across workflow stages and blind mode keeps peer decisions hidden", () => {
-    reset();
-    save("reviewer-a", "One paper comment across every phase");
-    save("reviewer-b", "Independent peer comment");
+  await check("comments remain shared across workflow stages and blind mode keeps peer decisions hidden", async () => {
+    await reset();
+    await save("reviewer-a", "One paper comment across every phase");
+    await save("reviewer-b", "Independent peer comment");
     for (const stage of ["title_abstract", "full_text", "extraction"]) {
       const state = read();
       study(state).stage = stage;
@@ -128,7 +130,7 @@ try {
       ];
       write(state);
       for (const actor of ["reviewer-a", "reviewer-b", "owner"]) {
-        const payload = store.getAppStateForUser(actor);
+        const payload = await store.getAppStateForUser(actor);
         assert.equal(study(payload).stage, stage);
         assert.deepEqual(comments(payload).map(item => item.text), ["One paper comment across every phase", "Independent peer comment"]);
         assert.ok(payload.decisions.every(item => item.userId === actor));
@@ -137,24 +139,24 @@ try {
     }
   });
 
-  await check("blank text removes only the author's comment and persists the deletion marker", () => {
+  await check("blank text removes only the author's comment and persists the deletion marker", async () => {
     const state = fixture();
     study(state).comments = [comment("reviewer-a", "Own comment"), comment("reviewer-b", "Peer comment")];
     state.decisions = [vote("old-note", "reviewer-a", { note: "Original migrated note", isCurrent: false })];
-    reset(state);
-    save("reviewer-a", " \n\t ");
+    await reset(state);
+    await save("reviewer-a", " \n\t ");
     assert.deepEqual(comments(read()), [comment("reviewer-b", "Peer comment")]);
-    assert.deepEqual(comments(store.getAppStateForUser("reviewer-a")), [comment("reviewer-b", "Peer comment")]);
-    save("reviewer-b", "");
+    assert.deepEqual(comments(await store.getAppStateForUser("reviewer-a")), [comment("reviewer-b", "Peer comment")]);
+    await save("reviewer-b", "");
     assert.deepEqual(study(read()).comments, []);
-    assert.deepEqual(comments(store.getAppStateForUser("reviewer-a")), [], "old vote notes cannot resurrect deleted comments");
+    assert.deepEqual(comments(await store.getAppStateForUser("reviewer-a")), [], "old vote notes cannot resurrect deleted comments");
     assert.equal(read().decisions[0].note, "Original migrated note", "historical votes are preserved");
     const eventCount = read().events.length;
-    save("reviewer-a", "");
+    await save("reviewer-a", "");
     assert.equal(read().events.length, eventCount, "deleting a missing comment adds no audit entry");
   });
 
-  await check("invalid input, inaccessible projects, and mismatched study IDs cannot modify comments", () => {
+  await check("invalid input, inaccessible projects, and mismatched study IDs cannot modify comments", async () => {
     for (const [actor, text, targetStudy, targetProject, status] of [
       ["missing-user", "text", studyId, projectId, 401], ["outsider", "text", studyId, projectId, 403],
       ["reviewer-a", "text", "private-paper", "private-project", 403],
@@ -163,15 +165,15 @@ try {
       ["reviewer-a", null, studyId, projectId, 400], ["reviewer-a", {}, studyId, projectId, 400],
       ["reviewer-a", undefined, studyId, projectId, 400], ["reviewer-a", "x".repeat(10_001), studyId, projectId, 400]
     ]) {
-      const before = reset();
-      assert.throws(() => save(actor, text, targetStudy, targetProject), error => error.status === status);
+      const before = await reset();
+      await assert.rejects(() => save(actor, text, targetStudy, targetProject), error => error.status === status);
       assert.deepEqual(read(), before, "rejected edits preserve persisted state");
     }
-    reset();
-    assert.equal(comments(save("reviewer-a", ` ${"x".repeat(10_000)} `))[0].text.length, 10_000);
+    await reset();
+    assert.equal(comments(await save("reviewer-a", ` ${"x".repeat(10_000)} `))[0].text.length, 10_000);
   });
 
-  await check("legacy vote notes migrate once by author while numeric note badges and vote reasons stay out of comments", () => {
+  await check("legacy vote notes migrate once by author while numeric note badges and vote reasons stay out of comments", async () => {
     const state = fixture();
     delete study(state).comments;
     state.decisions = [
@@ -184,7 +186,7 @@ try {
     ];
     const originalDecisions = structuredClone(state.decisions);
     write(state);
-    const payload = store.getAppStateForUser("owner");
+    const payload = await store.getAppStateForUser("owner");
     const own = comments(payload).find(item => item.userId === "reviewer-a");
     assert.equal(comments(payload).length, 3);
     assert.ok(own.text.indexOf("Earlier note") < own.text.indexOf("Later note"), "legacy notes retain chronological order");
@@ -195,26 +197,16 @@ try {
     for (const decision of read().decisions) assert.deepEqual(decision, originalDecisions.find(item => item.id === decision.id));
     assert.ok(payload.decisions.every(item => item.userId === "owner"), "sharing intentional comment text cannot reveal peer vote fields");
     const first = structuredClone(comments(payload));
-    assert.deepEqual(comments(store.getAppStateForUser("reviewer-b")), first, "repeat loads do not reappend migrated text");
-    save("reviewer-a", "");
-    assert.ok(!comments(store.getAppStateForUser("reviewer-a")).some(item => item.userId === "reviewer-a"));
+    assert.deepEqual(comments(await store.getAppStateForUser("reviewer-b")), first, "repeat loads do not reappend migrated text");
+    await save("reviewer-a", "");
+    assert.ok(!comments(await store.getAppStateForUser("reviewer-a")).some(item => item.userId === "reviewer-a"));
     const empty = fixture();
     empty.decisions = [vote("legacy-but-deleted", "reviewer-a", { note: "Do not restore" })];
-    reset(empty);
-    assert.deepEqual(comments(store.getAppStateForUser("reviewer-a")), [], "explicit empty comments mark a completed migration");
-    assert.deepEqual(comments(store.getAppStateForUser("reviewer-b")), [], "numeric report.notes alone never fabricates text");
+    await reset(empty);
+    assert.deepEqual(comments(await store.getAppStateForUser("reviewer-a")), [], "explicit empty comments mark a completed migration");
+    assert.deepEqual(comments(await store.getAppStateForUser("reviewer-b")), [], "numeric report.notes alone never fabricates text");
   });
 
-  // Extract the actual SQL hydration functions without opening a database connection.
-  const parser = require("next/dist/compiled/babel/parser");
-  const sqlSource = fs.readFileSync(path.join(root, "scripts/postgres-state-io.mjs"), "utf8");
-  const sqlSyntax = parser.parse(sqlSource, { sourceType: "module" });
-  const sqlFunctions = ["asArray", "readJsonObject", "readStudies"].map(name => {
-    const node = sqlSyntax.program.body.find(item => item.type === "FunctionDeclaration" && item.id?.name === name);
-    assert.ok(node, `${name} is available for isolated SQL hydration checks`);
-    return sqlSource.slice(node.start, node.end);
-  }).join("\n");
-  const readStudies = new Function(`${sqlFunctions}\nreturn readStudies;`)();
   await check("PostgreSQL study hydration retains comments and the empty migration marker", async () => {
     const saved = [comment("reviewer-a", "Saved in JSON payload")];
     const rows = [
@@ -227,24 +219,23 @@ try {
     assert.equal(result[2].comments, undefined, "unmigrated records retain their migration eligibility");
   });
 
-  await check("PostgreSQL retries preserve concurrent peer comments and unrelated project changes", () => {
-    let databaseState = reset();
+  await check("PostgreSQL retries preserve concurrent peer comments and unrelated project changes", async () => {
+    let databaseState = await reset();
     let revision = 1, attempts = 0;
     const operations = [];
     process.env.PRISMATICA_STORAGE_MODE = "postgres";
-    childProcess.execFileSync = (_command, args, options) => {
-      const action = args[1];
+    postgresState.runPostgresStateIo = async (action, payload) => {
       operations.push(action);
-      if (action === "read-screening-state") return JSON.stringify({ state: databaseState, revision: String(revision) });
+      if (action === "read-screening-state") return structuredClone({ state: databaseState, revision: String(revision) });
       assert.equal(action, "write-screening-patch", "comment saves use a scoped patch rather than overwriting the workspace");
-      const mutation = JSON.parse(options.input);
+      const mutation = JSON.parse(JSON.stringify(payload));
       attempts += 1;
       if (attempts === 1) {
         study(databaseState).comments.push(comment("reviewer-b", "Concurrent peer comment"));
         databaseState.studies.find(item => item.id === "other-paper").abstract = "Concurrent unrelated paper edit";
         databaseState.projects[0].description = "Concurrent project settings";
         revision += 1;
-        return JSON.stringify({ updated: false });
+        return { updated: false };
       }
       assert.equal(mutation.revision, String(revision));
       assert.equal(mutation.changes.studies.upserts.length, 1);
@@ -262,10 +253,10 @@ try {
       }
       if (mutation.project) databaseState.projects[0] = mutation.project;
       databaseState.events.unshift(...mutation.events);
-      return JSON.stringify({ updated: true });
+      return { updated: true };
     };
     try {
-      const payload = save("reviewer-a", "Own concurrent comment");
+      const payload = await save("reviewer-a", "Own concurrent comment");
       assert.equal(attempts, 2);
       assert.deepEqual(comments(payload).map(item => item.text), ["Concurrent peer comment", "Own concurrent comment"]);
       assert.deepEqual(comments(databaseState), comments(payload));
@@ -274,29 +265,29 @@ try {
       assert.equal(databaseState.events.length, 1, "a retry persists one comment event");
       assert.ok(!operations.includes("write"));
     } finally {
-      childProcess.execFileSync = originalExec;
+      postgresState.runPostgresStateIo = originalPostgresIo;
       process.env.PRISMATICA_STORAGE_MODE = "file";
     }
   });
 
-  await check("PostgreSQL retries recheck membership before applying a comment", () => {
-    let databaseState = reset();
+  await check("PostgreSQL retries recheck membership before applying a comment", async () => {
+    let databaseState = await reset();
     let attempts = 0;
     process.env.PRISMATICA_STORAGE_MODE = "postgres";
-    childProcess.execFileSync = (_command, args) => {
-      if (args[1] === "read-screening-state") return JSON.stringify({ state: databaseState, revision: String(attempts + 1) });
-      assert.equal(args[1], "write-screening-patch");
+    postgresState.runPostgresStateIo = async (action) => {
+      if (action === "read-screening-state") return structuredClone({ state: databaseState, revision: String(attempts + 1) });
+      assert.equal(action, "write-screening-patch");
       attempts += 1;
       databaseState.projects[0].memberIds = ["reviewer-b"];
-      return JSON.stringify({ updated: false });
+      return { updated: false };
     };
     try {
-      assert.throws(() => save("reviewer-a", "Revoked reviewer comment"), error => error.status === 403);
+      await assert.rejects(() => save("reviewer-a", "Revoked reviewer comment"), error => error.status === 403);
       assert.equal(attempts, 1);
       assert.deepEqual(comments(databaseState), []);
       assert.deepEqual(databaseState.events, []);
     } finally {
-      childProcess.execFileSync = originalExec;
+      postgresState.runPostgresStateIo = originalPostgresIo;
       process.env.PRISMATICA_STORAGE_MODE = "file";
     }
   });
@@ -504,6 +495,7 @@ try {
 
   await check("the parent comment save updates only matching comments and preserves unrelated review state", async () => {
     const source = fs.readFileSync(path.join(root, "components/prisma-review-app.tsx"), "utf8");
+    const parser = require("next/dist/compiled/babel/parser");
     const syntax = parser.parse(source, { sourceType: "module", plugins: ["typescript", "jsx"] });
     let handler;
     function visit(node) {
@@ -613,7 +605,6 @@ try {
   console.log(`Paper comment checks passed (${passed}).`);
 } finally {
   Module._resolveFilename = originalResolve;
-  childProcess.execFileSync = originalExec;
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);
   fs.rmSync(temp, { recursive: true, force: true });

@@ -77,12 +77,6 @@ export function useAuthState({ registrationEnabled, isAuthenticated, hasCaptchaC
     setRegisterForm((previous) => ({ ...previous, captchaAnswer: "" }));
   }
 
-  function applySuccessfulRegistration(email: string, password: string) {
-    setLoginEmail(email);
-    setLoginPassword(password);
-    resetRegisterForm();
-  }
-
   function clearLoginPassword() {
     setLoginPassword("");
   }
@@ -104,7 +98,6 @@ export function useAuthState({ registrationEnabled, isAuthenticated, hasCaptchaC
     updateRegisterForm,
     resetRegisterForm,
     clearRegisterCaptcha,
-    applySuccessfulRegistration,
     clearLoginPassword
   };
 }

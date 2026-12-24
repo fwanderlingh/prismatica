@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
+import { readScreeningRevision, writeFullStateMutation, writeScreeningPatch } from '../lib/postgresQueries.mjs';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
-const childProcess = require('node:child_process');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'prismatica-decisions-'));
 const originalResolve = Module._resolveFilename;
-const originalExec = childProcess.execFileSync;
 const originalEnv = { ...process.env };
 let passed = 0;
 
@@ -33,7 +32,7 @@ try {
     },
     files: [path.join(root, 'lib/serverStore.ts')]
   }));
-  originalExec(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
+  execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
   Module._resolveFilename = function (request, parent, ...args) {
     if (request.startsWith('@/')) request = path.join(out, request.slice(2));
     return originalResolve.call(this, request, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, 'node_modules')] }, ...args);
@@ -44,6 +43,7 @@ try {
     PRISMATICA_ADMIN_EMAIL: 'decision-admin@example.test', PRISMATICA_ADMIN_PASSWORD: 'isolated-decision-password'
   });
   const store = require(path.join(out, 'lib/serverStore.js'));
+  const postgresState = require(path.join(out, 'lib/postgresState.js'));
   const seeds = require(path.join(out, 'lib/prismaData.js'));
   const stamp = '2026-10-20T12:00:00.000Z';
   const user = (id, isAdmin = false) => ({
@@ -84,25 +84,25 @@ try {
   const vote = (reviewerId = actor.id, decisionValue = 'include') => store.addScreeningDecisionForUser(reviewerId, { projectId, studyId, decisionValue });
   const current = (state, stage, reviewerId) => state.decisions.filter(item => item.isCurrent && item.stage === stage && item.userId === reviewerId);
 
-  await check('file persistence preserves vote history, undo, checkout handoff, and full-text workflow', () => {
+  await check('file persistence preserves vote history, undo, checkout handoff, and full-text workflow', async () => {
     write(fixture());
-    vote();
+    await vote();
     let state = read();
     const originalVote = current(state, 'title_abstract', actor.id)[0];
     assert.equal(originalVote.decisionValue, 'include');
     assert.ok(state.screeningCheckouts.some(item => item.studyId === 'decision-study-2' && item.userId === actor.id), 'saving a vote reserves the next active citation');
     assert.ok(!state.screeningCheckouts.some(item => item.studyId === studyId && item.userId === actor.id));
     assert.equal(state.reports.length, 0, 'one vote does not prematurely advance the citation');
-    const changed = vote(actor.id, 'exclude');
+    const changed = await vote(actor.id, 'exclude');
     state = read();
     assert.equal(changed.decisionAction.previousDecisionId, originalVote.id);
     assert.equal(state.decisions.find(item => item.id === originalVote.id).isCurrent, false);
     assert.equal(current(state, 'title_abstract', actor.id).length, 1);
-    store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: originalVote.id });
+    await store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: originalVote.id });
     state = read();
     assert.equal(state.decisions.length, 3, 'undo retains the original and superseding audit records');
     assert.equal(current(state, 'title_abstract', actor.id)[0].decisionValue, 'include');
-    vote(peer.id);
+    await vote(peer.id);
     state = read();
     assert.equal(state.studies.find(item => item.id === studyId).stage, 'full_text');
     assert.equal(state.reports.length, 1);
@@ -112,7 +112,7 @@ try {
     ], 'reaching the threshold persists only the vote while creating the full-text report');
     const reportId = state.reports[0].id;
     for (const reviewerId of [actor.id, peer.id]) {
-      store.updateReportForUser(reviewerId, projectId, reportId, { retrievalStatus: 'retrieved', decisionValue: 'include' });
+      await store.updateReportForUser(reviewerId, projectId, reportId, { retrievalStatus: 'retrieved', decisionValue: 'include' });
     }
     state = read();
     assert.equal(state.studies.find(item => item.id === studyId).stage, 'extraction');
@@ -121,7 +121,18 @@ try {
     assert.equal(state.events.length, 6, 'each decision or undo persists one audit event');
   });
 
-  await check('screening advancement, undo, and reopening preserve one user audit action even with minimal retention', () => {
+  await check('overlapping file-backed votes preserve both reviewers and advance the study once', async () => {
+    write(fixture());
+    await Promise.all([vote(actor.id), vote(peer.id)]);
+    const state = read();
+    for (const reviewerId of [actor.id, peer.id]) {
+      assert.equal(current(state, 'title_abstract', reviewerId).length, 1);
+    }
+    assert.equal(state.reports.length, 1);
+    assert.equal(state.studies.find(item => item.id === studyId).stage, 'full_text');
+  });
+
+  await check('screening advancement, undo, and reopening preserve one user audit action even with minimal retention', async () => {
     for (const auditHistoryLimit of [1, 100]) {
       const initial = fixture();
       initial.projects[0].abstractRequiredVotes = 1;
@@ -135,30 +146,30 @@ try {
         assert.ok(state.events.every(event => event.actorId === actor.id));
         return state;
       }
-      vote();
+      await vote();
       let state = expectAction('Voted Include');
       assert.equal(state.studies[0].stage, 'full_text');
       assert.equal(state.reports.length, 1);
-      store.undoScreeningDecisionForUser(actor.id, { projectId, studyId });
+      await store.undoScreeningDecisionForUser(actor.id, { projectId, studyId });
       state = expectAction('Undid latest screening vote');
       assert.equal(state.studies[0].stage, 'title_abstract');
       assert.equal(state.reports.length, 0);
-      vote();
+      await vote();
       state = expectAction('Voted Include');
       assert.equal(state.studies[0].stage, 'full_text');
       assert.equal(state.reports.length, 1);
-      store.reopenTitleAbstractDecisionForUser(actor.id, projectId, studyId);
+      await store.reopenTitleAbstractDecisionForUser(actor.id, projectId, studyId);
       state = expectAction('Returned citation to title/abstract queue');
       assert.equal(state.studies[0].stage, 'title_abstract');
       assert.equal(state.reports.length, 0);
     }
   });
 
-  await check('undo rejects unrelated, current, missing, and superseded prior decisions without changing history', () => {
+  await check('undo rejects unrelated, current, missing, and superseded prior decisions without changing history', async () => {
     write(fixture());
-    vote();
+    await vote();
     const firstVote = current(read(), 'title_abstract', actor.id)[0];
-    vote(actor.id, 'exclude');
+    await vote(actor.id, 'exclude');
     const baseline = read();
     for (const change of [
       { userId: peer.id }, { studyId: 'decision-study-2' }, { projectId: 'unrelated-project' },
@@ -169,19 +180,19 @@ try {
       const previous = { ...structuredClone(firstVote), ...change, id: 'invalid-prior-decision', isCurrent: change.isCurrent ?? false };
       state.decisions.push(previous);
       write(state);
-      assert.throws(() => store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: previous.id }), error => error.status === 400);
+      await assert.rejects(() => store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: previous.id }), error => error.status === 400);
       assert.deepEqual(read().decisions, state.decisions, 'invalid undo never updates any reviewer history');
       assert.deepEqual(read().events, state.events, 'invalid undo never appends an audit event');
     }
     write(baseline);
-    assert.throws(() => store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: 'missing-decision' }), error => error.status === 400);
-    vote(actor.id, 'maybe');
+    await assert.rejects(() => store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: 'missing-decision' }), error => error.status === 400);
+    await vote(actor.id, 'maybe');
     const latest = read();
-    assert.throws(() => store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: firstVote.id }), error => error.status === 409);
+    await assert.rejects(() => store.undoScreeningDecisionForUser(actor.id, { projectId, studyId, previousDecisionId: firstVote.id }), error => error.status === 409);
     assert.deepEqual(read().decisions, latest.decisions, 'a stale undo cannot replace a newer vote');
   });
 
-  await check('settled file-state reads do not rewrite the state file', () => {
+  await check('settled file-state reads do not rewrite the state file', async () => {
     write(fixture());
     const originalWriteFile = fs.writeFileSync;
     let stateWrites = 0;
@@ -190,11 +201,11 @@ try {
       return originalWriteFile.call(this, filename, ...args);
     };
     try {
-      store.getAppStateForUser(actor.id);
+      await store.getAppStateForUser(actor.id);
       assert.equal(stateWrites, 1, 'the initial read persists normalized legacy/default fields once');
       stateWrites = 0;
-      store.getAppStateForUser(actor.id);
-      store.getAppStateForUser(actor.id);
+      await store.getAppStateForUser(actor.id);
+      await store.getAppStateForUser(actor.id);
       assert.equal(stateWrites, 0, 'unchanged application reads incur no disk write');
     } finally {
       fs.writeFileSync = originalWriteFile;
@@ -238,30 +249,40 @@ try {
     for (const event of mutation.events) databaseState.events.unshift(event);
     revision += 1;
   }
-  childProcess.execFileSync = (_command, args, options) => {
-    const action = args[1];
+  postgresState.runPostgresStateIo = async (action, payload) => {
     operations.push(action);
-    if (action === 'read') return JSON.stringify({ ...databaseState, __storageRevision: String(revision) });
-    if (action === 'read-screening-state') return JSON.stringify({
+    if (action === 'read') return structuredClone({ ...databaseState, __storageRevision: String(revision) });
+    if (action === 'read-screening-state') return structuredClone({
       state: { ...databaseState, __storageRevision: String(revision) }, revision: String(revision)
     });
     if (action === 'write-screening-patch') {
-      const mutation = JSON.parse(options.input);
+      const mutation = JSON.parse(JSON.stringify(payload));
       assert.ok(!('users' in mutation), 'incremental decisions do not send account snapshots for persistence');
       assert.ok(!('authSettings' in mutation));
       assert.ok(!('reviewSettings' in mutation));
       attempts += 1;
       const intercepted = beforeCommit?.(mutation, attempts);
-      if (intercepted) return JSON.stringify(intercepted);
+      if (intercepted) return intercepted;
       assert.equal(mutation.revision, String(revision));
       savedMutation = mutation;
       applyMutation(mutation);
-      return JSON.stringify({ updated: true });
+      return { updated: true };
     }
     throw new Error(`Unexpected decision persistence operation: ${action}`);
   };
 
-  await check('a conflicting vote retries fresh inputs and preserves concurrent changes', () => {
+  await check('a vote waits for a delayed PostgreSQL write and reports its failure', async () => {
+    resetDatabase(fixture(), async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      throw new Error('Simulated delayed write failure');
+    });
+    await assert.rejects(vote(), /Simulated delayed write failure/);
+    assert.equal(attempts, 1, 'a database error is not an optimistic concurrency conflict');
+    assert.deepEqual(databaseState.decisions, []);
+    assert.deepEqual(databaseState.events, []);
+  });
+
+  await check('a conflicting vote retries fresh inputs and preserves concurrent changes', async () => {
     const initial = fixture();
     const unrelated = { ...structuredClone(initial.projects[0]), id: 'unrelated-project', title: 'Preserve unrelated review' };
     initial.projects.push(unrelated);
@@ -284,7 +305,7 @@ try {
       revision += 1;
       return { updated: false };
     });
-    const payload = vote();
+    const payload = await vote();
     assert.equal(attempts, 2);
     assert.equal(operations.filter(action => action === 'read-screening-state').length, 2, 'retry reads a new consistent snapshot');
     assert.ok(!operations.includes('write'), 'a decision never replaces all PostgreSQL state');
@@ -311,14 +332,14 @@ try {
     bridgeMutation = structuredClone(savedMutation);
   });
 
-  await check('access denial at commit is reported without writing or retrying', () => {
+  await check('access denial at commit is reported without writing or retrying', async () => {
     resetDatabase(fixture(), () => ({ updated: false, status: 403, error: 'Membership removed concurrently.' }));
-    assert.throws(() => vote(), error => error.status === 403 && /Membership removed/.test(error.message));
+    await assert.rejects(() => vote(), error => error.status === 403 && /Membership removed/.test(error.message));
     assert.equal(attempts, 1);
     assert.equal(databaseState.decisions.length, 0);
   });
 
-  await check('session revocation during a retry cannot authorize a pending vote', () => {
+  await check('session revocation during a retry cannot authorize a pending vote', async () => {
     resetDatabase(fixture(), (mutation, attempt) => {
       if (attempt === 1) {
         databaseState.users[1].emailAuth.sessionVersion = 'revoked-session';
@@ -328,12 +349,12 @@ try {
       assert.equal(mutation.sessionVersion, 'original-session', 'retries retain the session that authorized the initial request');
       return { updated: false, status: 401, error: 'Your session is no longer valid. Sign in again.' };
     });
-    assert.throws(() => vote(), error => error.status === 401);
+    await assert.rejects(() => vote(), error => error.status === 401);
     assert.equal(databaseState.decisions.length, 0);
     assert.ok(attempts <= 2);
   });
 
-  await check('deleted citations and removed memberships are revalidated on retry', () => {
+  await check('deleted citations and removed memberships are revalidated on retry', async () => {
     for (const scenario of ['citation', 'membership', 'project']) {
       const initial = fixture();
       initial.projects[0].ownerId = peer.id;
@@ -346,20 +367,20 @@ try {
         revision += 1;
         return { updated: false };
       });
-      assert.throws(() => vote(), error => [400, 403, 404, 409].includes(error.status), `${scenario} must reject the stale request`);
+      await assert.rejects(() => vote(), error => [400, 403, 404, 409].includes(error.status), `${scenario} must reject the stale request`);
       assert.equal(databaseState.decisions.length, 0);
       assert.equal(attempts, 1);
     }
   });
 
-  await check('repeated contention stops with a retryable conflict and no write', () => {
+  await check('repeated contention stops with a retryable conflict and no write', async () => {
     resetDatabase(fixture(), () => { revision += 1; return { updated: false }; });
-    assert.throws(() => vote(), error => error.status === 409);
+    await assert.rejects(() => vote(), error => error.status === 409);
     assert.equal(attempts, 5);
     assert.equal(databaseState.decisions.length, 0);
   });
 
-  await check('PostgreSQL reversal persists its explicit audit action and removes the unused full-text report', () => {
+  await check('PostgreSQL reversal persists its explicit audit action and removes the unused full-text report', async () => {
     for (const [action, reverse] of [
       ['Undid latest screening vote', () => store.undoScreeningDecisionForUser(actor.id, { projectId, studyId })],
       ['Returned citation to title/abstract queue', () => store.reopenTitleAbstractDecisionForUser(actor.id, projectId, studyId)]
@@ -367,11 +388,11 @@ try {
       const initial = fixture();
       initial.projects[0].abstractRequiredVotes = 1;
       resetDatabase(initial);
-      vote();
+      await vote();
       assert.deepEqual(savedMutation.events.map(event => event.action), ['Voted Include']);
       assert.equal(databaseState.studies[0].stage, 'full_text');
       assert.equal(databaseState.reports.length, 1);
-      reverse();
+      await reverse();
       assert.deepEqual(savedMutation.events.map(event => event.action), [action]);
       assert.deepEqual(databaseState.events.map(event => event.action), [action, 'Voted Include']);
       assert.equal(databaseState.studies[0].stage, 'title_abstract');
@@ -379,57 +400,48 @@ try {
     }
   });
 
-  await check('PostgreSQL screening, undo, reopen, report updates, and checkouts use incremental persistence', () => {
+  await check('PostgreSQL screening, undo, reopen, report updates, and checkouts use incremental persistence', async () => {
     const initial = fixture();
     initial.projects[0].abstractRequiredVotes = 1;
     initial.projects[0].fullTextRequiredVotes = 2;
     resetDatabase(initial);
-    vote();
+    await vote();
     let reportId = databaseState.reports[0].id;
     assert.equal(databaseState.studies[0].stage, 'full_text');
-    store.updateReportForUser(actor.id, projectId, reportId, { retrievalStatus: 'retrieved', decisionValue: 'include' });
+    await store.updateReportForUser(actor.id, projectId, reportId, { retrievalStatus: 'retrieved', decisionValue: 'include' });
     assert.equal(databaseState.studies[0].stage, 'full_text');
-    store.updateReportForUser(peer.id, projectId, reportId, { decisionValue: 'include' });
+    await store.updateReportForUser(peer.id, projectId, reportId, { decisionValue: 'include' });
     assert.equal(databaseState.studies[0].stage, 'extraction');
-    store.updateReportForUser(actor.id, projectId, reportId, { decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
+    await store.updateReportForUser(actor.id, projectId, reportId, { decisionValue: 'exclude', exclusionReasonId: 'Wrong population' });
     assert.equal(databaseState.studies[0].stage, 'full_text');
     assert.equal(current(databaseState, 'full_text', actor.id).length, 1);
     assert.equal(databaseState.decisions.filter(item => item.stage === 'full_text').length, 3);
-    store.reopenFullTextDecisionForUser(actor.id, projectId, reportId);
+    await store.reopenFullTextDecisionForUser(actor.id, projectId, reportId);
     assert.equal(current(databaseState, 'full_text', actor.id).length, 0);
-    store.updateReportForUser(actor.id, projectId, reportId, { decisionValue: 'include' });
-    store.reopenTitleAbstractDecisionForUser(actor.id, projectId, studyId);
+    await store.updateReportForUser(actor.id, projectId, reportId, { decisionValue: 'include' });
+    await store.reopenTitleAbstractDecisionForUser(actor.id, projectId, studyId);
     assert.equal(current(databaseState, 'title_abstract', actor.id).length, 0);
     assert.ok(databaseState.reports.some(item => item.id === reportId), 'downstream full-text work is retained when title screening reopens');
     assert.ok(!operations.includes('write'), 'full-text decisions and reopening avoid full-state replacement');
     resetDatabase();
-    vote();
-    store.undoScreeningDecisionForUser(actor.id, { projectId, studyId });
+    await vote();
+    await store.undoScreeningDecisionForUser(actor.id, { projectId, studyId });
     assert.equal(current(databaseState, 'title_abstract', actor.id).length, 0);
-    store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'acquire', checkoutId: 'separate-request-checkout' });
+    await store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'acquire', checkoutId: 'separate-request-checkout' });
     assert.ok(databaseState.screeningCheckouts.some(item => item.checkoutId === 'separate-request-checkout'));
-    store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'release', checkoutId: 'separate-request-checkout' });
+    await store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'release', checkoutId: 'separate-request-checkout' });
     assert.ok(!databaseState.screeningCheckouts.some(item => item.checkoutId === 'separate-request-checkout'));
-    store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'acquire', checkoutId: 'first-checkout' });
-    store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId: 'decision-study-2', stage: 'title_abstract', action: 'acquire', checkoutId: 'second-checkout' });
+    await store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'acquire', checkoutId: 'first-checkout' });
+    await store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId: 'decision-study-2', stage: 'title_abstract', action: 'acquire', checkoutId: 'second-checkout' });
     const held = databaseState.screeningCheckouts.filter(item => item.userId === actor.id && item.stage === 'title_abstract');
     assert.deepEqual(held.map(item => item.checkoutId), ['second-checkout'], 'acquiring replaces the reviewer\'s earlier checkout');
-    store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'release', checkoutId: 'first-checkout' });
+    await store.updateScreeningCheckoutForUser(actor.id, { projectId, studyId, stage: 'title_abstract', action: 'release', checkoutId: 'first-checkout' });
     assert.ok(databaseState.screeningCheckouts.some(item => item.checkoutId === 'second-checkout'), 'a late release of a replaced checkout keeps the current one');
     assert.ok(!operations.includes('write'), 'the entire screening lifecycle avoids full-state replacement');
   });
 
-  childProcess.execFileSync = originalExec;
-
   // Execute the production SQL helpers with a client double. No database
   // credentials or external state are used by this regression script.
-  const pgSource = fs.readFileSync(path.join(root, 'scripts/postgres-state-io.mjs'), 'utf8');
-  const context = {};
-  vm.runInNewContext(pgSource.slice(0, pgSource.indexOf('run().catch')).replace('import { Client } from "pg";', '') + `
-    this.writePatch = writeScreeningPatch;
-    this.writeFull = writeFullStateMutation;
-    this.readRevision = readScreeningRevision;
-  `, context);
   const mutates = sql => /^\s*(INSERT|UPDATE|DELETE|TRUNCATE)\b/i.test(sql);
   function bridgeClient({
     currentActor = { id: actor.id, name: actor.name, is_admin: false, email_auth: { sessionVersion: 'original-session' } },
@@ -462,7 +474,7 @@ try {
     const mutation = structuredClone(bridgeMutation);
     mutation.changes.reports.deleteIds.push('obsolete-report');
     const client = bridgeClient({ currentProject: freshProject });
-    assert.equal((await context.writePatch(client, mutation)).updated, true);
+    assert.equal((await writeScreeningPatch(client, mutation)).updated, true);
     assert.equal(client.queries[0].sql, 'BEGIN');
     assert.equal(client.queries.at(-1).sql, 'COMMIT');
     const writes = client.queries.filter(({ sql }) => mutates(sql));
@@ -500,7 +512,7 @@ try {
       { lockFailure: true }
     ]) {
       const client = bridgeClient(scenario);
-      const result = await context.writePatch(client, bridgeMutation);
+      const result = await writeScreeningPatch(client, bridgeMutation);
       assert.equal(result.updated, false);
       if (scenario.status) assert.equal(result.status, scenario.status);
       assert.equal(client.queries.at(-1).sql, 'ROLLBACK');
@@ -511,7 +523,7 @@ try {
   await check('SQL failures and attempts to move records across projects roll back atomically', async () => {
     for (const scenario of [{ sqlFailure: true }, { foreignRecord: true }]) {
       const client = bridgeClient(scenario);
-      await assert.rejects(context.writePatch(client, bridgeMutation), /Simulated decision persistence failure|cannot move records/);
+      await assert.rejects(writeScreeningPatch(client, bridgeMutation), /Simulated decision persistence failure|cannot move records/);
       assert.equal(client.queries.at(-1).sql, 'ROLLBACK');
       assert.ok(!client.queries.some(({ sql }) => sql === 'COMMIT'));
     }
@@ -519,7 +531,7 @@ try {
 
   await check('project revisions cover workflow, checkout, identity, and policy inputs', async () => {
     const client = bridgeClient();
-    await context.readRevision(client, projectId);
+    await readScreeningRevision(client, projectId);
     const query = client.queries[0];
     for (const table of ['review_projects', 'review_studies', 'review_reports', 'review_decisions',
       'review_extraction_templates', 'review_extraction_responses', 'review_extraction_consensus',
@@ -533,7 +545,7 @@ try {
 
   await check('a stale full-state writer cannot erase a newly committed vote', async () => {
     const client = bridgeClient({ currentRevision: 'fresh-state-revision' });
-    const result = await context.writeFull(client, { ...fixture(), __expectedRevision: 'stale-state-revision' });
+    const result = await writeFullStateMutation(client, { ...fixture(), __expectedRevision: 'stale-state-revision' });
     assert.equal(result.updated, false);
     assert.equal(client.queries.at(-1).sql, 'ROLLBACK');
     assert.ok(!client.queries.some(({ sql }) => mutates(sql)), 'stale full-state writes stop before account changes or truncation');
@@ -542,7 +554,6 @@ try {
   console.log(`Decision persistence checks passed: ${passed}.`);
 } finally {
   Module._resolveFilename = originalResolve;
-  childProcess.execFileSync = originalExec;
   for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
   Object.assign(process.env, originalEnv);
   fs.rmSync(temp, { recursive: true, force: true });

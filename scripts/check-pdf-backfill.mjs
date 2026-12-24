@@ -9,9 +9,11 @@ import path from "node:path";
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "prismatica-pdf-backfill-"));
 try {
   const scripts = path.join(temp, "scripts");
+  const lib = path.join(temp, "lib");
+  const pg = path.join(temp, "node_modules/pg");
   const sdk = path.join(temp, "node_modules/@aws-sdk/client-s3");
   const directory = path.join(temp, "pdfs/my-project");
-  for (const dir of [scripts, sdk, directory]) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [scripts, lib, pg, sdk, directory]) fs.mkdirSync(dir, { recursive: true });
   const cli = path.join(scripts, "backfill-pdfs-to-minio.mjs");
   fs.copyFileSync(new URL("./backfill-pdfs-to-minio.mjs", import.meta.url), cli);
   fs.writeFileSync(path.join(sdk, "package.json"), JSON.stringify({ type: "module", exports: "./index.js" }));
@@ -27,15 +29,36 @@ try {
       }
     }
   `);
-  fs.writeFileSync(path.join(scripts, "postgres-state-io.mjs"), `
+  fs.writeFileSync(path.join(pg, "package.json"), JSON.stringify({ type: "module", exports: "./index.js" }));
+  fs.writeFileSync(path.join(pg, "index.js"), `
     import fs from "node:fs";
-    const snapshot = fs.readFileSync("state.json", "utf8");
-    if (process.argv[2] === "read") process.stdout.write(snapshot);
-    else {
-      const state = JSON.parse(fs.readFileSync(0, "utf8"));
-      const updated = state.__expectedRevision === JSON.parse(snapshot).__storageRevision;
+    export class Client {
+      constructor({ connectionString }) {
+        if (connectionString !== process.env.DATABASE_URL) throw new Error("Missing database URL");
+      }
+      async connect() {
+        this.connected = true;
+        fs.appendFileSync("connections", "open ");
+      }
+      async end() {
+        this.connected = false;
+        fs.appendFileSync("connections", "close ");
+      }
+    }
+  `);
+  fs.writeFileSync(path.join(lib, "postgresQueries.mjs"), `
+    import fs from "node:fs";
+    export async function executePostgresOperation(client, action, state) {
+      await new Promise(resolve => setImmediate(resolve));
+      if (!client.connected) throw new Error("No database connection");
+      fs.appendFileSync("connections", action + " ");
+      if (process.env.FAIL_READ && action === "read") throw new Error("Test database failure");
+      const snapshot = JSON.parse(fs.readFileSync("state.json", "utf8"));
+      if (action === "read") return snapshot;
+      if (action !== "write") throw new Error("Unexpected action");
+      const updated = state.__expectedRevision === snapshot.__storageRevision;
       if (updated) fs.writeFileSync("state.json", JSON.stringify(state));
-      process.stdout.write(JSON.stringify({ updated }));
+      return { updated };
     }
   `);
 
@@ -46,30 +69,40 @@ try {
   const objectKey = `reports/my-project/${name}`;
   const statePath = path.join(temp, "state.json");
   const uploaded = path.join(temp, "uploaded");
+  const connections = path.join(temp, "connections");
   const local = path.join(directory, name);
   fs.writeFileSync(local, pdf);
   fs.writeFileSync(path.join(directory, legacy), pdf);
-  function run(storagePath, mode = "file", conflict = false) {
+  function run(storagePath, mode = "file", { conflict = false, dryRun = false, failRead = false } = {}) {
     const report = { id: "My Report", projectId: "My Project", fileName: "file.pdf", checksum, storagePath };
     fs.writeFileSync(statePath, JSON.stringify({ reports: [report], __storageRevision: "old" }));
     fs.writeFileSync(uploaded, "");
-    const result = spawnSync(process.execPath, [cli], {
+    fs.writeFileSync(connections, "");
+    const result = spawnSync(process.execPath, dryRun ? [cli, "--dry-run"] : [cli], {
       cwd: temp, encoding: "utf8",
       env: {
         PRISMATICA_DATA_FILE: statePath, PRISMATICA_STORAGE_MODE: mode, CONFLICT: conflict ? "1" : "",
+        DATABASE_URL: "postgresql://unused.invalid/test", FAIL_READ: failRead ? "1" : "",
         PRISMATICA_S3_ENDPOINT: "https://unused.invalid", PRISMATICA_S3_BUCKET: "unused",
         PRISMATICA_S3_ACCESS_KEY: "unused", PRISMATICA_S3_SECRET_KEY: "unused"
       }
     });
-    assert.equal(result.status, conflict ? 1 : 0, result.stderr);
+    assert.equal(result.status, conflict || failRead ? 1 : 0, result.stderr);
     if (conflict) assert.match(result.stderr, /workspace changed during backfill/i);
+    if (failRead) assert.match(result.stderr, /test database failure/i);
+    const expectedConnections = dryRun || failRead ? "open read close " : "open read close open write close ";
+    assert.equal(fs.readFileSync(connections, "utf8"), mode === "postgres" ? expectedConnections : "");
     return JSON.parse(fs.readFileSync(statePath)).reports;
   }
   for (const mode of ["file", "postgres"]) {
     assert.equal(run(local, mode)[0].storagePath, objectKey);
     assert.equal(fs.readFileSync(uploaded, "utf8").trim(), objectKey);
-    assert.deepEqual(run(local, mode, true), [], "a concurrent deletion must survive the backfill");
+    assert.deepEqual(run(local, mode, { conflict: true }), [], "a concurrent deletion must survive the backfill");
+    assert.equal(run(local, mode, { dryRun: true })[0].storagePath, local);
+    assert.equal(fs.readFileSync(uploaded, "utf8"), "", "dry runs must not upload PDFs");
   }
+  assert.equal(run(local, "postgres", { failRead: true })[0].storagePath, local);
+  assert.equal(fs.readFileSync(uploaded, "utf8"), "", "failed database reads must not upload PDFs");
   assert.equal(run(objectKey)[0].storagePath, objectKey);
   assert.equal(fs.readFileSync(uploaded, "utf8").trim(), objectKey);
   assert.equal(run("")[0].storagePath, `reports/my-project/${legacy}`);

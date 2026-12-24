@@ -2,7 +2,8 @@ import type { StoredEmailAuth } from "./serverStore";
 import fs from "fs";
 import { normalizeAuditHistoryLimit } from "./auditHistory";
 import path from "path";
-import { Pool } from "pg";
+import type { Pool } from "pg";
+import { getPostgresStatePool } from "./postgresState";
 
 type StoredUserRecord = {
   id: string;
@@ -38,8 +39,6 @@ type StoredState = {
   users?: StoredUserRecord[];
 };
 
-let pool: Pool | null = null;
-
 function dataFilePath() {
   if (process.env.PRISMATICA_DATA_FILE) {
     return path.resolve(/*turbopackIgnore: true*/ process.env.PRISMATICA_DATA_FILE);
@@ -52,17 +51,6 @@ function usersSyncEnabled() {
     return false;
   }
   return process.env.PRISMATICA_USERS_SYNC_POSTGRES === "true" && Boolean(process.env.DATABASE_URL);
-}
-
-function getPool() {
-  if (!pool) {
-    const databaseUrl = process.env.DATABASE_URL;
-    if (!databaseUrl) {
-      throw new Error("DATABASE_URL is required when PRISMATICA_USERS_SYNC_POSTGRES=true.");
-    }
-    pool = new Pool({ connectionString: databaseUrl });
-  }
-  return pool;
 }
 
 function readState(): StoredState {
@@ -208,7 +196,7 @@ export async function syncUserByIdToPostgres(userId: string) {
     return;
   }
 
-  const client = getPool();
+  const client = getPostgresStatePool();
   await upsertUser(client, user);
 }
 
@@ -220,7 +208,7 @@ export async function syncAuthSettingsToPostgres() {
   const state = readState();
   const registrationEnabled = state.authSettings?.registrationEnabled ?? true;
 
-  const client = getPool();
+  const client = getPostgresStatePool();
   await upsertAuthSettings(client, registrationEnabled, state.authSettings?.transactionalEmailEnabled ?? false);
 }
 
@@ -239,7 +227,7 @@ export async function syncReviewSettingsToPostgres() {
     50
   );
 
-  const client = getPool();
+  const client = getPostgresStatePool();
   await upsertReviewSettings(
     client,
     screeningCheckoutWindowMinutes,
@@ -254,6 +242,6 @@ export async function deleteUserByIdFromPostgres(userId: string) {
     return;
   }
 
-  const client = getPool();
+  const client = getPostgresStatePool();
   await client.query("DELETE FROM app_users WHERE id = $1", [userId]);
 }

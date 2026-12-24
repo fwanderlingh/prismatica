@@ -66,7 +66,7 @@ import { getExtractionConsensusQueue } from "@/lib/consensusQueue";
 import { getNavigationAttention, getProjectAttention } from "@/lib/projectAttention";
 import { readFileWithProgress, readImportProgress, type LoadProgress as LoadingProgress } from "@/lib/loadProgress";
 import { LoadProgress } from "./review-sections/load-progress";
-import type { ApiErrorPayload, AppAuthSettings, AppMutationPayload, AppStatePayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "@/lib/apiTypes";
+import type { ApiErrorPayload, AppAuthSettings, AppMutationPayload, AppStatePayload, AuthSessionPayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "@/lib/apiTypes";
 import { evaluateStage, type DecisionValue } from "@/lib/workflow";
 import { formatAuthorList } from "@/lib/reviewDisplay";
 import {
@@ -750,7 +750,6 @@ export function PrismaReviewApp() {
     updateRegisterForm,
     resetRegisterForm,
     clearRegisterCaptcha,
-    applySuccessfulRegistration,
     clearLoginPassword
   } = useAuthState({
     registrationEnabled: authSettings.registrationEnabled,
@@ -1353,10 +1352,30 @@ export function PrismaReviewApp() {
     };
   }, [activeView, currentUser.isAdmin, isAuthResolved, isAuthenticated]);
 
-  function retryWorkspace() {
+  function requestWorkspace(detail: string) {
+    setIsAuthResolved(false);
     setWorkspaceLoadFailed(false);
-    setWorkspaceProgress({ label: "Loading your workspace", detail: "Retrying the connection." });
+    setWorkspaceProgress({ label: "Loading your workspace", detail });
     setWorkspaceAttempt((attempt) => attempt + 1);
+  }
+
+  function startAuthenticatedSession(payload: AuthSessionPayload) {
+    if (!payload?.currentUser?.id || typeof payload.currentUser.email !== "string") {
+      throw new Error("The server returned an incomplete sign-in response. Please try again.");
+    }
+    const { currentUser } = payload;
+    switchAuthMode("signIn");
+    setAuthNotice("");
+    setLoginEmail(currentUser.email);
+    clearLoginPassword();
+    resetRegisterForm();
+    resetNewProjectForm(currentUser);
+    setTemporaryPasswordNotices([]);
+    setUsers([currentUser]);
+    setCurrentUserId(currentUser.id);
+    setIsAuthenticated(true);
+    // Keep navigation and review actions paused until the separate workspace request succeeds.
+    requestWorkspace("Waiting for your reviews and permissions from the server.");
   }
 
   useEffect(() => {
@@ -1862,7 +1881,7 @@ export function PrismaReviewApp() {
             <div className="loginForm">
               <h1>We couldn’t load your workspace</h1>
               <p className="subtle">Check your connection or try again in a moment.</p>
-              <button type="button" className="primaryButton" onClick={retryWorkspace}>Retry</button>
+              <button type="button" className="primaryButton" onClick={() => requestWorkspace("Retrying the connection.")}>Retry</button>
             </div>
           ) : (
             <div className="authLoadingBody">
@@ -1936,7 +1955,7 @@ export function PrismaReviewApp() {
     setLoginError("");
     setPendingAuthAction("login");
     try {
-      const payload = await apiRequest<AppStatePayload>("/api/auth/login", {
+      const payload = await apiRequest<AuthSessionPayload>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({
           email: loginEmail,
@@ -1944,8 +1963,7 @@ export function PrismaReviewApp() {
         })
       });
       blurActiveFormControl();
-      applyAppState(payload);
-      setIsAuthenticated(true);
+      startAuthenticatedSession(payload);
     } catch (error) {
       setLoginError(getErrorMessage(error));
     } finally {
@@ -1982,7 +2000,7 @@ export function PrismaReviewApp() {
     setLoginError("");
     setPendingAuthAction("register");
     try {
-      const payload = await apiRequest<AppStatePayload | { verificationRequired: true; message: string }>("/api/auth/register", {
+      const payload = await apiRequest<AuthSessionPayload | { verificationRequired: true; message: string }>("/api/auth/register", {
         method: "POST",
         body: JSON.stringify({
           name,
@@ -2003,10 +2021,7 @@ export function PrismaReviewApp() {
         setAuthNotice(payload.message);
         return;
       }
-      applyAppState(payload);
-      applySuccessfulRegistration(payload.currentUser.email, registerForm.password);
-      resetNewProjectForm(payload.currentUser);
-      setIsAuthenticated(true);
+      startAuthenticatedSession(payload);
     } catch (error) {
       setLoginError(getErrorMessage(error));
       loadAuthConfig().catch(() => undefined);

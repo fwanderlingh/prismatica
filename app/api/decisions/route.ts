@@ -7,7 +7,7 @@ export async function POST(request: Request) {
     const userId = await requireSessionUserId();
     const body = await readJsonBody(request);
     return jsonOk(
-      addScreeningDecisionForUser(userId, {
+      await addScreeningDecisionForUser(userId, {
         projectId: String(body.projectId ?? ""),
         studyId: String(body.studyId ?? ""),
         decisionValue: body.decisionValue as DecisionValue,

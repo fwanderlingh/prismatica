@@ -6,7 +6,7 @@ export async function POST(request: Request) {
   try {
     const adminUserId = await requireSessionUserId();
     const body = await readJsonBody(request);
-    const payload = adminCreateUserForUser(adminUserId, body);
+    const payload = await adminCreateUserForUser(adminUserId, body);
     if (payload.createdUserId) {
       await syncUserByIdToPostgres(payload.createdUserId);
     }

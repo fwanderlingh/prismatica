@@ -7,7 +7,7 @@ export async function POST(request: Request, context: { params: Promise<{ projec
     const userId = await requireSessionUserId();
     const { projectId } = await context.params;
     const body = await readJsonBody(request);
-    const payload = inviteUserToProjectForUser(userId, projectId, {
+    const payload = await inviteUserToProjectForUser(userId, projectId, {
       name: String(body.name ?? ""),
       email: String(body.email ?? ""),
       title: String(body.title ?? "")

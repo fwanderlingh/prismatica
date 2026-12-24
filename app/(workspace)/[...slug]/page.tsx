@@ -75,7 +75,7 @@ async function assertProjectRouteAccess(projectId: string, slug: string[]) {
     redirect(`/sign-in?redirect=${encodeURIComponent(buildRedirectPath(slug))}`);
   }
 
-  if (!canAccessProjectRoute(projectId, userId)) {
+  if (!(await canAccessProjectRoute(projectId, userId))) {
     notFound();
   }
 }

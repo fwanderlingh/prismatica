@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { copyPostgresQueries } from './postgres-test-helpers.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
@@ -18,6 +19,7 @@ let client;
 let pgCtl;
 let started = false;
 
+let postgresState;
 try {
   const out = path.join(temp, 'out');
   const config = path.join(temp, 'tsconfig.json');
@@ -30,6 +32,7 @@ try {
     files: [path.join(root, 'lib/serverStore.ts')]
   }));
   execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', config], { stdio: 'inherit' });
+  copyPostgresQueries(out);
   Module._resolveFilename = function (request, parent, ...args) {
     if (request.startsWith('@/')) request = path.join(out, request.slice(2));
     return originalResolve.call(this, request, { ...parent, paths: [...(parent?.paths ?? []), path.join(root, 'node_modules')] }, ...args);
@@ -73,6 +76,7 @@ try {
     assert.fail(`Unexpected S3 command: ${command.constructor.name}`);
   };
 
+  postgresState = require(path.join(out, 'lib/postgresState.js'));
   const store = require(path.join(out, 'lib/serverStore.js'));
   const seeds = require(path.join(out, 'lib/prismaData.js'));
   const admin = {
@@ -90,7 +94,7 @@ try {
   const fixture = {
     users: [admin, outsider], projects: [project, { ...project, id: 'other' }], studies: [study], reports: [report]
   };
-  execFileSync(process.execPath, [path.join(root, 'scripts/postgres-state-io.mjs'), 'write'], { input: JSON.stringify(fixture) });
+  assert.equal((await postgresState.runPostgresStateIo('write', fixture)).updated, true);
   const pdf = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n');
   const upload = async () => (await store.uploadReportPdfForUser(admin.id, project.id, report.id, {
     fileName: 'test.pdf', mimeType: 'application/pdf', size: pdf.length, contentBase64: pdf.toString('base64')
@@ -225,6 +229,7 @@ try {
   await assert.rejects(download(), { status: 404 });
   console.log('PDF deletion checks passed: authorization, stale versions, rollback, concurrent edits, retries, identical re-uploads and legacy fallback cleanup.');
 } finally {
+  await postgresState?.closePostgresStatePool();
   Module._resolveFilename = originalResolve;
   S3Client.prototype.send = originalSend;
   if (client) await client.end();

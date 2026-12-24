@@ -4,7 +4,7 @@ import { getMaintenanceSettings } from "@/lib/serverMaintenance";
 
 export async function GET() {
   try {
-    const config = getPublicAuthConfig();
+    const config = await getPublicAuthConfig();
     config.maintenanceEnabled = (await getMaintenanceSettings()).enabled;
     if (config.maintenanceEnabled) config.authSettings.registrationEnabled = false;
     const response = jsonOk(config);
