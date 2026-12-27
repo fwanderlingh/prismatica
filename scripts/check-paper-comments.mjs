@@ -295,6 +295,7 @@ try {
   const React = require("react");
   const { renderToStaticMarkup } = require("react-dom/server");
   const { PaperComments } = require(path.join(out, "components/paper-comments.js"));
+  const { NotificationContext } = require(path.join(out, "components/notifications.js"));
   const nodes = node => !node || typeof node !== "object" ? [] : Array.isArray(node)
     ? node.flatMap(nodes) : [node, ...nodes(node.props?.children)];
   const text = node => node == null ? "" : typeof node === "string" || typeof node === "number" ? String(node)
@@ -339,7 +340,12 @@ try {
   // shim supplies client snapshots and effects; JSX and state mutations remain
   // the production implementation, and no browser or network is involved.
   async function withCommentClient(test) {
-    const hooks = Object.fromEntries(["useId", "useEffect", "useSyncExternalStore"].map(key => [key, React[key]]));
+    const hooks = Object.fromEntries(["useId", "useEffect", "useSyncExternalStore", "useContext"].map(key => [key, React[key]]));
+    const notifications = [];
+    React.useContext = context => {
+      assert.equal(context, NotificationContext);
+      return { notify: feedback => notifications.push(feedback) };
+    };
     React.useId = () => "comment-test";
     React.useEffect = effect => { effect(); };
     React.useSyncExternalStore = (_subscribe, getSnapshot) => getSnapshot();
@@ -349,7 +355,7 @@ try {
     const open = props => nodes(render(props)).find(node => node.type === "button" && /^(Edit|Add) your comment$/.test(node.props["aria-label"] ?? "")).props.onClick();
     const cancel = props => nodes(render(props)).find(node => node.type === "button" && text(node) === "Cancel").props.onClick();
     try {
-      await test({ render, editor, button, open, cancel,
+      await test({ render, editor, button, open, cancel, notifications,
         edit: (props, value) => {
           if (!editor(props)) open(props);
           editor(props).props.onChange({ target: { value } });
@@ -363,7 +369,7 @@ try {
   }
 
   await check("Edit and Add comment open only the author's editor; Save and Cancel restore the comment card", async () => {
-    await withCommentClient(async ({ render, editor, button, open, cancel, edit, click, settle }) => {
+    await withCommentClient(async ({ render, editor, button, open, cancel, edit, click, settle, notifications }) => {
       const requests = [];
       const peer = comment("reviewer-b", "Peer comment remains read-only");
       const props = { projectId: "edit-view-project", study: { ...study(fixture()), id: "edit-view-paper", comments: [comment("reviewer-a", "My original comment"), peer] },
@@ -385,6 +391,7 @@ try {
       assert.match(text(render(props)), /My original comment/);
       assert.doesNotMatch(text(render(props)), /A cancelled edit/);
       assert.deepEqual(requests, [], "cancelling sends no request");
+      assert.deepEqual(notifications, [], "cancelling sends no notification");
       open(props);
       assert.equal(editor(props).props.value, "My original comment", "Cancel discards the unsaved draft");
       edit(props, "  My updated comment  ");
@@ -396,14 +403,16 @@ try {
       await settle();
       assert.equal(editor(props), undefined, "saving returns to the uniform comment card");
       assert.match(text(render(props)), /My updated comment/);
-      assert.match(text(render(props)), /Comment saved\./);
+      assert.deepEqual(notifications, [{ status: "success", message: "Comment saved." }]);
+      assert.doesNotMatch(text(render(props)), /Comment saved\./);
       open(props);
       edit(props, "   ");
       click(props);
       await settle();
       assert.equal(editor(props), undefined);
       assert.match(text(render(props)), /No comment yet\./);
-      assert.match(text(render(props)), /Comment removed\./);
+      assert.deepEqual(notifications.at(-1), { status: "success", message: "Comment removed." });
+      assert.doesNotMatch(text(render(props)), /Comment removed\./);
       assert.ok(nodes(render(props)).some(node => node.props["aria-label"] === "Add your comment"));
       open(props);
       assert.equal(editor(props).props.value, "");
@@ -444,7 +453,7 @@ try {
   });
 
   await check("failed saves retain drafts and show retryable errors without changing peer text", async () => {
-    await withCommentClient(async ({ render, editor, button, edit, click, settle }) => {
+    await withCommentClient(async ({ render, editor, button, edit, click, settle, notifications }) => {
       const requests = [];
       const props = { projectId: "failed-project", study: { ...study(fixture()), id: "failed-paper", comments: [comment("reviewer-b", "Peer text stays unchanged")] },
         currentUser: user("reviewer-a"), onSaveComment: async (...args) => { requests.push(args); throw new Error("Temporary save failure"); } };
@@ -456,13 +465,14 @@ try {
       assert.deepEqual(requests, [[props.projectId, props.study.id, "Preserve this draft"]]);
       assert.equal(editor(props).props.value, "  Preserve this draft  ");
       assert.equal(button(props).props.disabled, false, "the failed comment can be retried");
+      assert.deepEqual(notifications, [], "retryable comment errors remain in the editor");
       assert.ok(nodes(render(props)).some(node => node.props?.role === "alert" && text(node) === "Temporary save failure"));
       assert.ok(nodes(render(props)).some(node => node.props?.className === "paperCommentText" && text(node) === "Peer text stays unchanged"));
     });
   });
 
   await check("a delayed save cannot clear drafts belonging to another paper or reviewer", async () => {
-    await withCommentClient(async ({ render, editor, button, open, cancel, edit, click, settle }) => {
+    await withCommentClient(async ({ render, editor, button, open, cancel, edit, click, settle, notifications }) => {
       let resolveSave;
       const requests = [];
       const props = { projectId: "pending-project", study: { ...study(fixture()), id: "pending-paper", comments: [] },
@@ -483,9 +493,10 @@ try {
       assert.equal(editor(otherUser).props.value, "Peer's unsaved draft");
       assert.equal(editor(props), undefined, "only the saved paper's editor closes");
       assert.match(text(render(props)), /First paper comment/);
-      assert.match(text(render(props)), /Comment saved\./, "updated server props keep the success confirmation visible");
+      assert.deepEqual(notifications, [{ status: "success", message: "Comment saved." }]);
       const refreshed = { ...props, study: structuredClone(props.study) };
-      assert.match(text(render(refreshed)), /Comment saved\./, "refreshing saved study objects does not clear the confirmation");
+      assert.match(text(render(refreshed)), /First paper comment/);
+      assert.equal(notifications.length, 1, "refreshing the saved study does not repeat the notification");
       open(props);
       assert.equal(editor(props).props.value, "First paper comment");
       assert.equal(button(props).props.disabled, true, "a successful save becomes the baseline");
@@ -571,20 +582,20 @@ try {
       [ScreeningSection, { projectScreeningStudies: [paper], totalScreeningStudyCount: 1, screeningProgress: 0, decisions: [],
         selectedProjectId: projectId, currentUserId: "reviewer-a", blindMode: true, studyIndex: 0, setStudyIndex: noop,
         titleAbstractEvaluations: new Map(), formatDecision: String, decisionTone: () => "info", currentStudy: paper,
-        stageEvaluation: { state: "awaiting_votes", label: "Awaiting votes" }, screeningMessage: "", canRecordScreeningDecision: true,
+        stageEvaluation: { state: "awaiting_votes", label: "Awaiting votes" }, canRecordScreeningDecision: true,
         checkoutError: "", currentUserDecision: undefined, currentStageDecisions: [], pendingScreeningDecision: null,
         isUndoingScreeningDecision: false, reviewedCount: 0, onOpenReviewed: noop, conflicts: [], onResolveConflict: noop,
         formatConflictResolutionHint: String, selectedProjectAbstractRequiredVotes: 2, addScreeningDecision: noop,
         undoLastDecision: noop, onPostpone: noop, canPostpone: false }],
       [FullTextSection, { hasProjectSeedData: false, phaseProgress: { percent: 0, label: "Awaiting votes" }, projectReportQueue: [report],
         totalFullTextReportCount: 1, activeReport: report, decisions: [], selectedProject: project, currentUser: user("reviewer-a"),
-        fullTextMessage: "", checkoutError: "", setActiveReportId: noop, setFullTextMessage: noop, pdfInputRef: { current: null },
+        checkoutError: "", setActiveReportId: noop, pdfInputRef: { current: null },
         pendingFullTextAction: null, uploadReportPdf: noop, updateFullTextReport: noop, formatDecision: String,
         formatConflictResolutionHint: String, decisionTone: () => "info", fullTextReason: "", setFullTextReason: noop,
         exclusionReasons: ["Wrong population"], studies: [paper], reviewedCount: 0, onOpenReviewed: noop, conflicts: [],
         onResolveConflict: noop, onOpenPdfUpload: noop }],
       [ExtractionSection, { activeCounts: { ...data.prismaCounts, studiesIncluded: 1 }, projectReportQueue: [report],
-        projectExtractionStudyIds: new Set([studyId]), selectedProject: project, currentUser: user("reviewer-a"), extractionMessage: "",
+        projectExtractionStudyIds: new Set([studyId]), selectedProject: project, currentUser: user("reviewer-a"),
         activeExtractionTemplate: { id: "template", title: "Extraction", fields: [], version: 1 }, saveExtractionTemplate: noop,
         isCreatingExtractionTemplate: false, isEditingExtractionTemplate: false, extractionTemplateForm: { title: "Extraction", fields: [] },
         setExtractionTemplateTitle: noop, removeExtractionTemplateField: noop, moveExtractionTemplateField: noop,

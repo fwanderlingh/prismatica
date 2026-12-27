@@ -1,6 +1,6 @@
 import type { LoadProgress as LoadingProgress } from "@/lib/loadProgress";
 import { LoadProgress } from "./load-progress";
-import { AlertTriangle, BookOpen, Check, ChevronDown, Database, FileArchive, FileSearch, FileText, GitMerge, Lock, Upload } from "lucide-react";
+import { BookOpen, ChevronDown, Database, FileArchive, FileSearch, FileText, GitMerge, Lock, Upload } from "lucide-react";
 import type { ChangeEvent, RefObject } from "react";
 import type { ImportBatch } from "@/lib/prismaData";
 import { Badge, EmptyState, SectionTitle } from "@/components/prisma-review-ui";
@@ -8,7 +8,6 @@ import { Badge, EmptyState, SectionTitle } from "@/components/prisma-review-ui";
 type ImportsSectionProps = {
   projectImportBatches: ImportBatch[];
   selectedReviewBatch: ImportBatch | undefined;
-  importMessage: string;
   isImportingCitation: boolean;
   importProgress: LoadingProgress | null;
   bibtexInputRef: RefObject<HTMLInputElement | null>;
@@ -20,7 +19,6 @@ type ImportsSectionProps = {
 export function ImportsSection({
   projectImportBatches,
   selectedReviewBatch,
-  importMessage,
   isImportingCitation,
   importProgress,
   bibtexInputRef,
@@ -30,7 +28,6 @@ export function ImportsSection({
 }: ImportsSectionProps) {
   const reviewBatches = projectImportBatches.filter((batch) => batch.status === "needs_review" || batch.parserWarnings > 0);
   const okBatches = projectImportBatches.filter((batch) => batch.status !== "needs_review" && batch.parserWarnings === 0);
-  const importMessageIsSuccess = !isImportingCitation && /deleted|imported|reviewed|saved|updated/i.test(importMessage);
 
   function renderBatchTable(batches: ImportBatch[]) {
     return (
@@ -116,15 +113,11 @@ export function ImportsSection({
           </button>
         </div>
       </section>
-      {importMessage ? (
-        <div
-          className={isImportingCitation ? "validationItem importProgress" : importMessageIsSuccess ? "validationItem ok" : "validationItem blocked"}
-          role={isImportingCitation ? undefined : "status"}
-          aria-live={isImportingCitation ? undefined : "polite"}
-        >
-          {isImportingCitation ? <span className="inlineSpinner" aria-hidden="true" /> : importMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
+      {isImportingCitation && importProgress ? (
+        <div className="validationItem importProgress">
+          <span className="inlineSpinner" aria-hidden="true" />
           <div className="importProgressContent">
-            {isImportingCitation && importProgress ? <LoadProgress {...importProgress} /> : <span>{importMessage}</span>}
+            <LoadProgress {...importProgress} />
           </div>
         </div>
       ) : null}

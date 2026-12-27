@@ -1,6 +1,6 @@
 import { ConnectedUsersPanel } from "@/components/connected-users-panel";
 import { useMemo, useState } from "react";
-import { AlertTriangle, Check, UserPlus, Users } from "lucide-react";
+import { UserPlus, Users } from "lucide-react";
 import type { AppUser } from "@/lib/prismaData";
 import { SectionTitle } from "@/components/prisma-review-ui";
 
@@ -18,8 +18,6 @@ type AdminCreateUserForm = {
 type RegisteredUsersSectionProps = {
   users: AppUser[];
   currentUser: AppUser;
-  adminDirectoryMessage: string;
-  createUserMessage: string;
   adminResetUserPassword: (user: AppUser) => void;
   adminDeleteUser: (user: AppUser) => void;
   adminChangeUserRole: (user: AppUser) => void;
@@ -38,8 +36,6 @@ const adminUsersPageSize = 10;
 export function RegisteredUsersSection({
   users,
   currentUser,
-  adminDirectoryMessage,
-  createUserMessage,
   adminResetUserPassword,
   adminDeleteUser,
   adminChangeUserRole,
@@ -52,8 +48,6 @@ export function RegisteredUsersSection({
   isCreatingUser,
   pendingUserAction
 }: RegisteredUsersSectionProps) {
-  const adminDirectoryMessageIsSuccess = /^(Temporary password|Deleted account|Created account|User account created|Granted administrator|Revoked administrator|Administrator access unchanged)/i.test(adminDirectoryMessage);
-  const createUserMessageIsSuccess = /^(Created account|User account created)/i.test(createUserMessage);
   const [userSearch, setUserSearch] = useState("");
   const filteredUsers = useMemo(() => {
     const terms = userSearch.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
@@ -163,12 +157,6 @@ export function RegisteredUsersSection({
               </button>
             </div>
           ) : null}
-          {adminDirectoryMessage ? (
-            <div role="status" className={adminDirectoryMessageIsSuccess ? "validationItem ok adminDirectoryFeedback" : "validationItem blocked adminDirectoryFeedback"}>
-              {adminDirectoryMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-              <span>{adminDirectoryMessage}</span>
-            </div>
-          ) : null}
         </div>
 
         <div className="panel">
@@ -204,15 +192,6 @@ export function RegisteredUsersSection({
                 </>
               )}
             </button>
-            {createUserMessage ? (
-              <div
-                className={createUserMessageIsSuccess ? "validationItem ok adminDirectoryFeedback" : "validationItem blocked adminDirectoryFeedback"}
-                role="status"
-              >
-                {createUserMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-                <span>{createUserMessage}</span>
-              </div>
-            ) : null}
           </form>
         </div>
 

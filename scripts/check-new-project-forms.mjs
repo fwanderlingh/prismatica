@@ -42,7 +42,7 @@ try {
       blindMode: true, abstractRequiredVotes: 2, fullTextRequiredVotes: 2,
       extractionRequiredVotes: 2, maybePolicy: "advance_to_full_text", memberIds: [user.id]
     },
-    creationStatus: "Ready to create", creationSummary: "Ready", teamMessage: "", memberSearch: "Reviewer",
+    creationStatus: "Ready to create", creationSummary: "Ready", memberSearch: "Reviewer",
     memberSearchResults: [], inviteDraft: { name: "New Reviewer", email: "new@example.org", title: "Reviewer" },
     canShowInviteForm: true, queuedInvites: [],
     ...Object.fromEntries([

@@ -916,7 +916,8 @@ h3 {
   grid-area: main;
   position: relative;
   min-width: 0;
-  padding: calc(10px * var(--ui-scale)) calc(22px * var(--ui-scale)) calc(34px * var(--ui-scale));
+  /* The last button on a page can scroll clear of a bottom notification. */
+  padding: calc(10px * var(--ui-scale)) calc(22px * var(--ui-scale)) calc(56px + max(16px, env(safe-area-inset-bottom, 0px)));
 }
 
 .mainAreaPending > :not(.mainLoadingOverlay) {
@@ -5163,8 +5164,94 @@ button:disabled {
   }
 }
 
-.adminDirectoryFeedback {
-  margin-top: calc(12px * var(--ui-scale));
+.notificationStack {
+  position: fixed;
+  z-index: 85;
+  inset-inline: max(12px, env(safe-area-inset-left, 0px)) max(12px, env(safe-area-inset-right, 0px));
+  bottom: calc(var(--keyboard-inset, 0px) + max(16px, env(safe-area-inset-bottom, 0px)));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+/* Leave the settings save controls reachable while the form is dirty. */
+body:has(.projectSettingsFloatingSave) .notificationStack {
+  bottom: max(calc(var(--keyboard-inset, 0px) + 16px), calc(max(12px, env(safe-area-inset-bottom, 0px)) + 84px));
+}
+
+.notificationCard {
+  position: relative;
+  width: fit-content;
+  max-width: min(100%, 28rem);
+  border-radius: 12px;
+  box-shadow: 0 4px 10px rgba(var(--shadow-rgb), 0.1), 0 10px 28px rgba(var(--shadow-rgb), 0.12);
+  pointer-events: auto;
+}
+
+.notificationCard .validationItem {
+  align-items: center;
+  min-height: 48px;
+  padding: 12px 48px 12px 15px;
+  gap: 10px;
+  border-radius: inherit;
+  font-size: 0.93rem;
+  line-height: 1.4;
+  font-weight: 650;
+}
+
+.notificationCard .validationItem.warning {
+  color: var(--toast-warning-text);
+  border-color: var(--toast-warning-border);
+  background: var(--toast-warning-bg);
+}
+
+.notificationCard .validationItem > :first-child {
+  flex: none;
+}
+
+.notificationCard .validationItem > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  max-height: 14vh;
+  max-height: 14dvh;
+  overflow-y: auto;
+}
+
+.notificationDismiss {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  color: var(--text);
+  background: transparent;
+}
+
+.notificationDismiss:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .notificationCard {
+    animation: notificationIn 160ms ease-out;
+  }
+}
+
+@keyframes notificationIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media print {
+  .notificationStack { display: none; }
 }
 
 .exportHistory {
@@ -5555,7 +5642,8 @@ button:disabled {
   }
 
   .mainArea {
-    padding: calc(14px * var(--ui-scale));
+    padding-top: calc(14px * var(--ui-scale));
+    padding-inline: calc(14px * var(--ui-scale));
   }
 
   .formActionsProminent {

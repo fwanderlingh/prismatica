@@ -8,6 +8,7 @@ import fs from "fs";
 import path from "path";
 import { isDeepStrictEqual, promisify } from "util";
 import { normalizeAuditHistoryLimit } from "./auditHistory";
+import { defaultNotificationDurationSeconds, isNotificationDurationSeconds, normalizeNotificationDurationSeconds } from "./notificationPreferences";
 import { restorePostgresEmailToken, updatePostgresEmailAccount, type EmailAccount } from "./postgresAccountEmail";
 import type { AuthSessionPayload, AppAuthSettings, AppReviewSettings, AppMutationPayload, AppStatePayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "./apiTypes";
 import { readProfileCredentials, updatePostgresProfile, type ProfileChanges } from "./postgresProfile";
@@ -206,6 +207,7 @@ function defaultAuthSettings(): AppAuthSettings {
 
 function defaultReviewSettings(): AppReviewSettings {
   return {
+    notificationDurationSeconds: defaultNotificationDurationSeconds,
     screeningCheckoutWindowMinutes: defaultScreeningCheckoutWindowMinutes,
     extractionCheckoutWindowMinutes: defaultExtractionCheckoutWindowMinutes,
     pdfUploadMaxSizeMb: defaultPdfUploadMaxSizeMb,
@@ -235,6 +237,7 @@ function normalizeReviewSettings(settings: Partial<AppReviewSettings> | undefine
       defaults.extractionCheckoutWindowMinutes
     ),
     pdfUploadMaxSizeMb: clampPdfUploadMaxSizeMb(settings?.pdfUploadMaxSizeMb, defaults.pdfUploadMaxSizeMb),
+    notificationDurationSeconds: normalizeNotificationDurationSeconds(settings?.notificationDurationSeconds),
     auditHistoryLimit: normalizeAuditHistoryLimit(settings?.auditHistoryLimit)
   };
 }
@@ -1746,26 +1749,25 @@ export async function updateAuthSettingsForUser(actor: ProjectActor, settings: P
 
 export async function updateReviewSettingsForUser(
   actor: ProjectActor,
-  settings: Partial<AppReviewSettings>
+  settings: Partial<Omit<AppReviewSettings, "notificationDurationSeconds">> & { notificationDurationSeconds?: unknown }
 ): Promise<AppMutationPayload> {
   const { id: adminUserIdInput, version } = projectIdentity(actor);
   const snapshot = usePostgresStateStore() ? await readManagement({ kind: "review-settings", userId: adminUserIdInput }, version) : undefined;
   const state = snapshot?.state ?? readFileProjectState(actor);
   const adminUser = requireAdminUser(state, adminUserIdInput);
 
+  const { notificationDurationSeconds, ...otherSettings } = settings;
+  if (notificationDurationSeconds !== undefined && !isNotificationDurationSeconds(notificationDurationSeconds)) {
+    throw new ApiError("Choose a supported notification duration.");
+  }
   const previousSettings = normalizeReviewSettings(state.reviewSettings);
-
   state.reviewSettings = normalizeReviewSettings({
     ...previousSettings,
-    ...settings
+    ...otherSettings,
+    notificationDurationSeconds: notificationDurationSeconds ?? previousSettings.notificationDurationSeconds
   });
 
-  const reviewSettingsChanged =
-    previousSettings.screeningCheckoutWindowMinutes !== state.reviewSettings.screeningCheckoutWindowMinutes ||
-    previousSettings.extractionCheckoutWindowMinutes !== state.reviewSettings.extractionCheckoutWindowMinutes ||
-    previousSettings.pdfUploadMaxSizeMb !== state.reviewSettings.pdfUploadMaxSizeMb ||
-    previousSettings.auditHistoryLimit !== state.reviewSettings.auditHistoryLimit;
-
+  const reviewSettingsChanged = !isDeepStrictEqual(previousSettings, state.reviewSettings);
   const eventMessage = reviewSettingsChanged ? "Updated global review settings" : "";
 
   if (eventMessage) {

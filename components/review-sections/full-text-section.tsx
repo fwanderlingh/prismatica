@@ -35,10 +35,8 @@ type FullTextSectionProps = {
   decisions: Decision[];
   selectedProject: ReviewProject;
   currentUser: AppUser;
-  fullTextMessage: string;
   checkoutError: string;
   setActiveReportId: (reportId: string) => void;
-  setFullTextMessage: (message: string) => void;
   pdfInputRef: RefObject<HTMLInputElement | null>;
   pendingFullTextAction: "upload" | "retrieval" | "include" | "exclude" | null;
   uploadReportPdf: (event: ChangeEvent<HTMLInputElement>) => void;
@@ -70,10 +68,8 @@ export function FullTextSection({
   decisions,
   selectedProject,
   currentUser,
-  fullTextMessage,
   checkoutError,
   setActiveReportId,
-  setFullTextMessage,
   pdfInputRef,
   pendingFullTextAction,
   uploadReportPdf,
@@ -215,16 +211,6 @@ export function FullTextSection({
   const fullTextStatusLabel = activeReport.fullTextStatusLabel ?? visibleFullTextEvaluation.label;
   const hasFullTextConflict = fullTextStatus === "conflict" || fullTextStatus === "needs_third_vote";
   const canRecordFullTextDecision = hasFullTextCheckout || (!hasFullTextConflict && Boolean(activeFullTextDecision));
-  const messageIsSuccess = /updated|saved|uploaded|completed/i.test(fullTextMessage);
-  const messageIsError = /error|failed|invalid|cannot|unable|missing|required|not found|forbidden|unauthorized|denied/i.test(fullTextMessage);
-  const fullTextMessageClassName = messageIsSuccess
-    ? "validationItem ok"
-    : messageIsError
-      ? "validationItem blocked"
-      : "validationItem muted";
-  const messageIsUploadRelated = pendingFullTextAction === "upload" || /upload|pdf/i.test(fullTextMessage);
-  const showUploadMessage = Boolean(fullTextMessage) && messageIsUploadRelated;
-  const showDecisionMessage = Boolean(fullTextMessage) && !messageIsUploadRelated;
   const canGoPreviousReport = activeReportIndex > 0;
   const canGoNextReport = activeReportIndex >= 0 && activeReportIndex < projectReportQueue.length - 1;
   const isFullTextActionPending = pendingFullTextAction !== null;
@@ -234,7 +220,6 @@ export function FullTextSection({
   function selectReport(reportId: string) {
     setPdfLoadState("loading");
     setActiveReportId(reportId);
-    setFullTextMessage("");
   }
 
   return (
@@ -347,7 +332,6 @@ export function FullTextSection({
             disabled={isFullTextActionPending}
             onChange={(event) => {
               const nextStatus = event.target.value as Report["retrievalStatus"];
-              setFullTextMessage("");
               if (nextStatus === "sought" && activeReport.retrievalStatus !== "sought") {
                 updateFullTextReport({ retrievalStatus: nextStatus });
               } else {
@@ -427,13 +411,6 @@ export function FullTextSection({
               </button>
             ) : null}
           </div>
-          {showDecisionMessage ? (
-            <div className={fullTextMessageClassName}>
-              {messageIsSuccess ? <Check size={17} /> : messageIsError ? <AlertTriangle size={17} /> : <Upload size={17} />}
-              <span>{fullTextMessage}</span>
-            </div>
-          ) : null}
-
           <label className="fieldLabel" htmlFor="exclusion-reason">
             Exclusion reason
           </label>
@@ -518,12 +495,6 @@ export function FullTextSection({
                 </button>
               </div>
             </div>
-            {showUploadMessage ? (
-              <div className={fullTextMessageClassName}>
-                {messageIsSuccess ? <Check size={17} /> : messageIsError ? <AlertTriangle size={17} /> : <Upload size={17} />}
-                <span>{fullTextMessage}</span>
-              </div>
-            ) : null}
             <div className={pdfViewerUrl ? "pdfCanvas pdfCanvasViewer" : "pdfCanvas"} aria-label="PDF review pane">
               {pdfViewerUrl ? (
                 <div className="pdfFrameWrap" aria-busy={isPdfLoading}>

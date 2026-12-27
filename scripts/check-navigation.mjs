@@ -134,7 +134,7 @@ try {
       queueLabel: "Screening queue", queueView: "screening", emptyTitle: "No reviews", emptyDescription: "Review a citation",
       items: [...dateFixtures.map(([completedAt], index) => ({ id: String(index), title: `Citation ${index}`, subtitle: "Study", statusLabel: "Included", statusTone: "success", completedAt })),
         { id: "undated", title: "Undated citation", subtitle: "Study", statusLabel: "Included", statusTone: "success" }],
-      message: "", pendingItemId: "", actionLabel: "Return to queue", onOpenQueue: noop, onReturnToQueue: noop
+      pendingItemId: "", actionLabel: "Return to queue", onOpenQueue: noop, onReturnToQueue: noop
     });
     assert.deepEqual(Array.from(reviewedHtml.matchAll(/<td>([^<]*)<\/td>/g), match => match[1]), [...dateFixtures.map(([, expected]) => expected), "Recorded"], "reviewed citations display European dates and 24-hour times");
     process.env.TZ = "UTC";
@@ -220,20 +220,20 @@ try {
   const screeningProps = { projectScreeningStudies: data.screeningStudies, totalScreeningStudyCount: 10, screeningProgress: 20,
     decisions: [], selectedProjectId: project.id, blindMode: project.blindMode, currentUserId: user.id, studyIndex: 0, setStudyIndex: noop, titleAbstractEvaluations: new Map(),
     formatDecision: String, decisionTone: () => "info", currentStudy: study, stageEvaluation: { state: "open", label: "Open" },
-    screeningNote: "", setScreeningNote: noop, screeningMessage: "", canRecordScreeningDecision: true, checkoutError: "", currentStageDecisions: [],
+    screeningNote: "", setScreeningNote: noop, canRecordScreeningDecision: true, checkoutError: "", currentStageDecisions: [],
     pendingScreeningDecision: null, isUndoingScreeningDecision: false, reviewedCount: 2, onOpenReviewed: noop, formatConflictResolutionHint: String,
     selectedProjectAbstractRequiredVotes: 2, addScreeningDecision: noop, undoLastDecision: noop, conflicts: [], onResolveConflict: noop };
   const dedupProps = { projectImportBatches: [], projectScreeningStudies: data.screeningStudies, recordsIdentified: 10,
-    projectDedupCandidates: data.dedupCandidates, pendingDedupAction: null, dedupMessage: "", isRejectingAllDedupCandidates: false,
+    projectDedupCandidates: data.dedupCandidates, pendingDedupAction: null, isRejectingAllDedupCandidates: false,
     updateDedupCandidate: noop, updateDedupStudy: noop, rejectAllPendingDedupCandidates: noop };
   const fullTextProps = { hasProjectSeedData: true, phaseProgress: { percent: 20, label: "20%" }, projectReportQueue: [report], totalFullTextReportCount: 1,
-    activeReport: report, decisions: [], selectedProject: project, currentUser: user, fullTextMessage: "", checkoutError: "",
-    setActiveReportId: noop, setFullTextMessage: noop, pdfInputRef: { current: null }, pendingFullTextAction: null, uploadReportPdf: noop,
+    activeReport: report, decisions: [], selectedProject: project, currentUser: user, checkoutError: "",
+    setActiveReportId: noop, pdfInputRef: { current: null }, pendingFullTextAction: null, uploadReportPdf: noop,
     updateFullTextReport: noop, formatDecision: String, formatConflictResolutionHint: String, decisionTone: () => "info", fullTextReason: "",
     setFullTextReason: noop, exclusionReasons: [], studies: data.screeningStudies, reviewedCount: 0, onOpenReviewed: noop, onOpenPdfUpload: noop,
     conflicts: [], onResolveConflict: noop };
   const extractionProps = { activeCounts: data.prismaCounts, projectReportQueue: [report], projectExtractionStudyIds: new Set([study.id]), selectedProject: project,
-    currentUser: user, extractionMessage: "", activeExtractionTemplate: { id: "template", title: "Review template", fields: [] }, isEditingExtractionTemplate: false,
+    currentUser: user, activeExtractionTemplate: { id: "template", title: "Review template", fields: [] }, isEditingExtractionTemplate: false,
     projectExtractionReports: [report], totalExtractionReportCount: 1, setActiveView: noop, setActiveExtractionReportId: noop, setActiveReportId: noop,
     projectScreeningStudies: data.screeningStudies, extractionResponses: [], extractionFormValues: {}, submitExtractionResponse: noop, reviewedCount: 0, onOpenReviewed: noop };
   const screeningHtml = html(loadSection("screening-section").ScreeningSection, screeningProps);
@@ -606,7 +606,7 @@ try {
     const review = { id: "delete-review", title: "Deleted test review" };
     const remaining = { id: "remaining-review", title: "Remaining review" };
     const requestedId = missing ? "missing / review" : review.id;
-    const hardRedirects = [], routeRequests = [], apiRequests = [], effects = [], dependencies = [];
+    const hardRedirects = [], routeRequests = [], apiRequests = [], notifications = [], effects = [], dependencies = [];
     let effectIndex = 0;
     const scope = {
       isAuthenticated: true, isAuthResolved: true,
@@ -615,14 +615,13 @@ try {
       userProjects: lastProject ? [review] : [review, remaining],
       homeView: isAdmin ? "adminReviews" : "dashboard", pendingRoutePath: null,
       confirmDiscardExtractionAnswers: () => true,
-      dashboardMessage: "", deleteProjectMessage: "", isDeletingProject: false,
+      isDeletingProject: false,
       buildPathForState, startTransition: callback => callback(),
       getPendingRouteLabel: () => "Opening reviews", getErrorMessage: error => error.message,
       setPendingRoutePath: value => scope.pendingRoutePath = value,
       setPendingRouteLabel: noop,
       setSelectedProjectId: value => scope.selectedProjectId = value,
-      setDashboardMessage: value => scope.dashboardMessage = value,
-      setDeleteProjectMessage: value => scope.deleteProjectMessage = value,
+      notify: feedback => notifications.push({ ...feedback }),
       setIsDeletingProject: value => scope.isDeletingProject = value,
       applyAppState(payload) {
         scope.userProjects = payload.projects;
@@ -659,7 +658,7 @@ try {
       scope.requestedProjectId = null;
       render();
     }
-    return { scope, render, commitRoute, hardRedirects, routeRequests, apiRequests };
+    return { scope, render, commitRoute, hardRedirects, routeRequests, apiRequests, notifications };
   }
 
   for (const isAdmin of [false, true]) {
@@ -675,7 +674,7 @@ try {
       assert.deepEqual(navigation.hardRedirects, [], `deletion waits for ${destination}, including lastProject=${lastProject}`);
       navigation.commitRoute(destination);
       assert.equal(navigation.scope.pendingRoutePath, null, "navigation completes after the dashboard pathname commits");
-      assert.equal(navigation.scope.dashboardMessage, "Review deleted successfully.");
+      assert.deepEqual(navigation.notifications, [{ status: "success", message: "Review deleted successfully." }]);
       assert.equal(navigation.scope.userProjects.length, lastProject ? 0 : 1);
       assert.deepEqual(navigation.hardRedirects, []);
     }
@@ -698,7 +697,7 @@ try {
   failedDeletion.render();
   await failedDeletion.scope.deleteCurrentProjectFromSettings();
   failedDeletion.render();
-  assert.equal(failedDeletion.scope.deleteProjectMessage, "Deletion failed.");
+  assert.deepEqual(failedDeletion.notifications, [{ status: "error", message: "Deletion failed." }]);
   assert.equal(failedDeletion.scope.isDeletingProject, false);
   assert.equal(failedDeletion.scope.userProjects.length, 2);
   assert.deepEqual(failedDeletion.routeRequests, []);

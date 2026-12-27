@@ -148,7 +148,7 @@ try {
   const accountForm = { ...await reloadUser(), currentPassword: "", newPassword: "", websitePalette: "coffee", websiteTheme: "dark", websiteWidth: "limited" };
   let selectedPalette;
   const props = {
-    currentUser: await reloadUser(), accountForm, accountMessage: "", accountMessageTarget: "preferences", pendingAccountAction: null,
+    currentUser: await reloadUser(), accountForm, isSigningOut: false, pendingAccountAction: null,
     handleLogout: noop, updateAccount: noop, onAccountNameChange: noop, onAccountOrganizationChange: noop,
     onAccountTitleChange: noop, onAccountCurrentPasswordChange: noop, onAccountNewPasswordChange: noop,
     onAccountPaletteChange: value => { selectedPalette = value; }, onAccountThemeChange: noop, onAccountWidthChange: noop
@@ -165,10 +165,11 @@ try {
   assert.equal(paletteSelect.props.value, "coffee");
   paletteSelect.props.onChange({ target: { value: "teal" } });
   assert.equal(selectedPalette, "teal", "the palette control updates the preview selection");
-  const savingSelect = nodes(ProfileSection({ ...props, pendingAccountAction: "preferences" })).find(node => node.type === "select" && node.props.value === "coffee");
-  assert.equal(savingSelect.props.disabled, true, "preferences cannot be changed during a save");
+  const savingSelects = nodes(ProfileSection({ ...props, pendingAccountAction: "preferences" })).filter(node => node.type === "select");
+  assert.ok(savingSelects.every(node => node.props.disabled), "preferences cannot be changed during a save");
   const markup = renderToStaticMarkup(React.createElement(ProfileSection, props));
   assert.match(markup, /Website (?:palette|theme)/);
+  assert.doesNotMatch(markup, /notification-duration|notification duration/i, "only administrators can configure the site-wide duration in System Settings");
   assert.match(markup, /Light/);
   assert.match(markup, /Dark/);
   assert.match(markup, /System/);
@@ -206,14 +207,14 @@ try {
   const app = findFunction(program.body, "PrismaReviewApp");
   const sourceText = node => source.slice(node.start, node.end);
   const preferenceEffects = app.body.body.filter(node => node.type === "ExpressionStatement" && ["useEffect", "useLayoutEffect"].includes(node.expression?.callee?.name))
-    .filter(node => sourceText(node).includes("setAccountForm(") || sourceText(node).includes("setAccountMessage(") || sourceText(node).includes("document.documentElement") || sourceText(node).includes("document.cookie"));
+    .filter(node => sourceText(node).includes("setAccountForm(") || sourceText(node).includes("document.documentElement") || sourceText(node).includes("document.cookie"));
   const effectCode = babel.core().transformSync(`${sourceText(findFunction(app.body.body, "updateAccount"))}\nfunction renderEffects({isAuthResolved, isAuthenticated, activeView, currentUser, accountForm}) {\n${preferenceEffects.map(sourceText).join("\n")}\n}`, {
     filename: "profile-preferences.ts", configFile: false, babelrc: false, presets: [babel.presetTypescript()]
   }).code;
   const attributes = new Map([["data-palette", "coffee"], ["data-theme", "dark"]]);
   const cookieJar = new Map([["prismatica_palette", "coffee"], ["prismatica_theme", "dark"]]);
   const effectSlots = [], pendingLayoutEffects = [], pendingEffects = [], requests = [], cookieWrites = [];
-  const paintedWidths = [];
+  const paintedWidths = [], notices = [];
   let effectCursor = 0, changed = false;
   const scheduleEffect = (queue, effect, dependencies) => {
     const index = effectCursor++, previous = effectSlots[index];
@@ -229,7 +230,8 @@ try {
     document: { documentElement: { setAttribute: (name, value) => attributes.set(name, value), removeAttribute: name => attributes.delete(name) } },
     window: { location: { protocol: "https:" } },
     setAccountForm(value) { scope.accountForm = typeof value === "function" ? value(scope.accountForm) : value; changed = true; },
-    setAccountMessage: value => { scope.accountMessage = value; }, setAccountMessageTarget: noop, setPendingAccountAction: value => { scope.pendingAccountAction = value; },
+    notify: ({ status, message }) => notices.push({ status, message }),
+    setPendingAccountAction: value => { scope.pendingAccountAction = value; },
     getErrorMessage: error => error.message,
     async apiRequest(url, options) {
       const body = JSON.parse(options.body);
@@ -323,10 +325,18 @@ try {
   assert.equal(attributes.get("data-palette"), "teal", "leaving the profile discards an unsaved palette preview");
   scope.activeView = "profile";
   render();
+  const apiRequest = scope.apiRequest;
+  scope.apiRequest = async () => { throw new Error("Could not save preferences."); };
+  await scope.updateAccount({ preventDefault: noop }, "preferences");
+  render();
+  assert.deepEqual(notices.at(-1), { status: "error", message: "Could not save preferences." });
+  assert.equal(scope.currentUser.websitePalette, "teal", "failed saves retain the existing palette");
+  assert.equal(scope.accountForm.websitePalette, "coffee", "failed saves preserve the draft for retry");
+  scope.apiRequest = apiRequest;
   await scope.updateAccount({ preventDefault: noop }, "preferences");
   render();
   assert.deepEqual(requests.at(-1).body, { websitePalette: "coffee" }, "Save Preferences sends only the edited preference");
-  assert.equal(scope.accountMessage, "Preferences saved.");
+  assert.deepEqual(notices.at(-1), { status: "success", message: "Preferences saved." });
   assert.equal(scope.accountForm.name, "Unsaved Name");
   assert.equal(scope.accountForm.newPassword, "draft-password", "saving appearance preserves unsaved account fields");
   assert.equal((await reloadUser()).websitePalette, "coffee");
@@ -341,7 +351,7 @@ try {
   await scope.updateAccount({ preventDefault: noop }, "account");
   render();
   assert.deepEqual(requests.at(-1).body, { name: "Unsaved Name" }, "Save Account sends only changed account fields");
-  assert.equal(scope.accountMessage, "Account details saved.");
+  assert.deepEqual(notices.at(-1), { status: "success", message: "Account details saved." });
   assert.equal(scope.accountForm.websitePalette, "teal", "saving the account preserves an unsaved appearance preview");
   assert.equal((await reloadUser()).websitePalette, "coffee");
   assert.equal(scope.currentUser.websiteWidth, "limited", "logout regression retains the signed-in user's limited-width preference");
@@ -437,7 +447,7 @@ try {
       }
     }
   }
-  console.log("Palette preference checks passed: saved initial appearance and auth hydration without painted defaults, legacy defaults, API save/reload, PostgreSQL serialization and migrations, account isolation, profile preview and save behavior, light/dark/system compatibility, and preserved semantic colors with the selected Coffee information background.");
+  console.log("Profile preference checks passed for appearance, save notifications and retry, API and PostgreSQL persistence, legacy defaults, migrations, and account isolation.");
 } finally {
   Module._resolveFilename = originalResolve;
   Module._load = originalLoad;

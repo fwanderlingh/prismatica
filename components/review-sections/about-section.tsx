@@ -1,7 +1,8 @@
 "use client";
 
-import { Fragment, useState } from "react";
-import { Accessibility, Check, Copy, GitMerge, Info, ListChecks } from "lucide-react";
+import { Fragment } from "react";
+import { Accessibility, Copy, GitMerge, Info, ListChecks } from "lucide-react";
+import { useNotifications } from "@/components/notifications";
 import { SectionTitle } from "@/components/prisma-review-ui";
 
 const navigationShortcuts = [
@@ -27,12 +28,11 @@ const softwareBibtex = [
 ].join("\n");
 
 export function AboutSection() {
-  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
+  const { notify } = useNotifications();
 
   async function copyBibtex() {
     try {
       await navigator.clipboard.writeText(softwareBibtex);
-      setCopyStatus("copied");
     } catch {
       // Support browsers where the Clipboard API is unavailable or blocked.
       const previousFocus = document.activeElement as HTMLElement | null;
@@ -44,14 +44,16 @@ export function AboutSection() {
       document.body.appendChild(textarea);
       textarea.select();
       try {
-        setCopyStatus(document.execCommand("copy") ? "copied" : "error");
+        if (!document.execCommand("copy")) throw new Error("Copy unavailable");
       } catch {
-        setCopyStatus("error");
+        notify({ status: "error", message: "Copy was unavailable. Select the BibTeX text and copy it manually." }, "bibtex");
+        return;
       } finally {
         textarea.remove();
         previousFocus?.focus({ preventScroll: true });
       }
     }
+    notify({ status: "success", message: "BibTeX citation copied." }, "bibtex");
   }
 
   return (
@@ -97,15 +99,11 @@ export function AboutSection() {
               <div className="aboutCitationToolbar">
                 <strong>BibTeX</strong>
                 <button className="ghostButton" type="button" onClick={copyBibtex} aria-label="Copy BibTeX citation">
-                  {copyStatus === "copied" ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
-                  {copyStatus === "copied" ? "Copied" : "Copy"}
+                  <Copy size={16} aria-hidden="true" /> Copy
                 </button>
               </div>
               <pre aria-label="BibTeX citation"><code>{softwareBibtex}</code></pre>
             </div>
-            <span role="status">
-              {copyStatus === "copied" ? "BibTeX citation copied." : copyStatus === "error" ? "Copy was unavailable. Select the BibTeX text and copy it manually." : ""}
-            </span>
           </div>
         </div>
       </section>

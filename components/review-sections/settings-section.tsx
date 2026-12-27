@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, FileText, Lock, Plus, Settings, UserRoundCheck, Users, X } from "lucide-react";
 import { type AppUser, type ReviewProject, type WorkspaceUser, roleRows } from "@/lib/prismaData";
-import type { FeedbackMessage } from "@/lib/feedback";
-import { Badge, FeedbackNotice, SectionTitle, StatusRow } from "@/components/prisma-review-ui";
+import { Badge, SectionTitle, StatusRow } from "@/components/prisma-review-ui";
 
 type ProjectSettingsFormShape = {
   title: string;
@@ -35,7 +34,7 @@ type SettingsSectionProps = {
   currentUser: AppUser;
   users: WorkspaceUser[];
   projectSettingsForm: ProjectSettingsFormShape;
-  projectSettingsMessage: string;
+  projectSettingsError: string;
   updateProjectSettings: (event: FormSubmitEvent) => void;
   onSettingsTitleChange: (value: string) => void;
   onSettingsOrganizationChange: (value: string) => void;
@@ -59,7 +58,6 @@ type SettingsSectionProps = {
   onInviteEmailChange: (value: string) => void;
   onInviteTitleChange: (value: string) => void;
   inviteUserToProject: (event: FormSubmitEvent) => void;
-  teamFeedback: FeedbackMessage | null;
   toggleProjectOwner: (userId: string) => void;
   removeUserFromProject: (userId: string) => void;
   teamAddPendingUserId: string | null;
@@ -68,7 +66,6 @@ type SettingsSectionProps = {
   isInvitingProjectUser: boolean;
   isSavingProjectSettings: boolean;
   hasProjectSeedData: boolean;
-  deleteProjectMessage: string;
   isDeletingProject: boolean;
   onDeleteProject: () => void;
 };
@@ -80,7 +77,7 @@ export function SettingsSection({
   currentUser,
   users,
   projectSettingsForm,
-  projectSettingsMessage,
+  projectSettingsError,
   updateProjectSettings,
   onSettingsTitleChange,
   onSettingsOrganizationChange,
@@ -104,7 +101,6 @@ export function SettingsSection({
   onInviteEmailChange,
   onInviteTitleChange,
   inviteUserToProject,
-  teamFeedback,
   toggleProjectOwner,
   removeUserFromProject,
   teamAddPendingUserId,
@@ -113,7 +109,6 @@ export function SettingsSection({
   isInvitingProjectUser,
   isSavingProjectSettings,
   hasProjectSeedData,
-  deleteProjectMessage,
   isDeletingProject,
   onDeleteProject
 }: SettingsSectionProps) {
@@ -148,8 +143,7 @@ export function SettingsSection({
     .filter((user): user is WorkspaceUser => Boolean(user));
   const canManageProject = selectedProject.ownerIds.includes(currentUser.id) || selectedProject.ownerId === currentUser.id;
   const canSubmitDelete = canManageProject && deleteConfirmationInput.trim() === DELETE_CONFIRMATION_TEXT;
-  const settingsMessageIsSuccess = projectSettingsMessage === "Project settings saved.";
-  const settingsSaveFailed = Boolean(projectSettingsMessage) && !settingsMessageIsSuccess;
+  const settingsSaveFailed = Boolean(projectSettingsError);
   const hasExclusionReasons = projectSettingsForm.exclusionReasonsText.trim().length > 0;
   const { exclusionReasonsText, ...settingsValues } = projectSettingsForm;
   const hasUnsavedSettings = canManageProject && (
@@ -201,7 +195,7 @@ export function SettingsSection({
 
       {showFloatingSave ? (
         <div className="projectSettingsFloatingSave" role="group" aria-label="Save project settings">
-          <span className="projectSettingsUnsaved" title={settingsSaveFailed ? projectSettingsMessage : undefined} aria-hidden="true">
+          <span className="projectSettingsUnsaved" title={settingsSaveFailed ? projectSettingsError : undefined} aria-hidden="true">
             {isSavingProjectSettings ? "Saving settings..." : settingsSaveFailed ? "Settings not saved" : "Unsaved changes"}
           </span>
           <button
@@ -214,13 +208,6 @@ export function SettingsSection({
           >
             {saveButtonContent}
           </button>
-        </div>
-      ) : null}
-
-      {projectSettingsMessage ? (
-        <div className={settingsMessageIsSuccess ? "validationItem ok" : "validationItem blocked"} role={settingsMessageIsSuccess ? "status" : "alert"}>
-          {settingsMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-          <span>{projectSettingsMessage}</span>
         </div>
       ) : null}
 
@@ -529,7 +516,6 @@ export function SettingsSection({
             </button>
           </form>
 
-          <FeedbackNotice feedback={teamFeedback} />
         </div>
       </section>
 
@@ -605,14 +591,6 @@ export function SettingsSection({
         </section>
       ) : null}
 
-      {deleteProjectMessage ? (
-        <section className="panel">
-          <div className="validationItem blocked">
-            <AlertTriangle size={17} />
-            <span>{deleteProjectMessage}</span>
-          </div>
-        </section>
-      ) : null}
     </div>
   );
 }

@@ -221,7 +221,7 @@ try {
       { projectId: detailProject.id, reportId: detailReport.id, userId: "reviewer", stage: "full_text", isCurrent: true, decisionValue: "exclude", exclusionReasonId: "My saved exclusion reason" }
     ],
     renderPaperComments: id => { commentsRequested.push(id); return detailProps.paperComments; },
-    fullTextMessage: "", pendingReopenItem: null, renderExclusionReasonCorrections: () => null,
+    pendingReopenItem: null, renderExclusionReasonCorrections: () => null,
     navigateToProjectView: (...args) => mutations.push(args), returnFullTextReportToQueue: (...args) => mutations.push(args)
   };
   const runRenderer = extra => vm.runInNewContext(`${rendererCode}\nrenderFullTextReviewed();`, { ...renderScope, ...extra });
@@ -283,7 +283,7 @@ try {
     flaggedFieldIds: [], resolvedValues: {}
   };
   const consensusProps = {
-    activeCounts: { studiesIncluded: 3 }, selectedProject: project, currentUser: { id: project.ownerId }, consensusMessage: "",
+    activeCounts: { studiesIncluded: 3 }, selectedProject: project, currentUser: { id: project.ownerId },
     activeExtractionTemplate: template, projectExtractionReports: reports, extractionResponses: responses,
     extractionConsensus: [record], activeExtractionReport: reports[0], projectScreeningStudies: consensusStudies,
     setActiveView: noop, setActiveExtractionReportId: id => selectedReports.push(id),

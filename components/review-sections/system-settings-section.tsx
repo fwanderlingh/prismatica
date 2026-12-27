@@ -1,23 +1,19 @@
-import { AlertTriangle, Check, Clock, ShieldCheck } from "lucide-react";
+import { Check, Clock, ShieldCheck } from "lucide-react";
 import type { AppAuthSettings, AppReviewSettings } from "@/lib/apiTypes";
+import { normalizeNotificationDurationSeconds, notificationDurationOptions, type NotificationDurationSeconds } from "@/lib/notificationPreferences";
 import { SectionTitle, StatusRow } from "@/components/prisma-review-ui";
 import { TransactionalEmailSettings } from "@/components/transactional-email-settings";
 
 type FormSubmitEvent = { preventDefault: () => void };
 
-export type ReviewSettingsForm = {
-  screeningCheckoutWindowMinutes: number;
-  extractionCheckoutWindowMinutes: number;
-  pdfUploadMaxSizeMb: number;
-  auditHistoryLimit: number;
-};
+function formatNotificationDuration(seconds: NotificationDurationSeconds) {
+  return seconds === 0 ? "Until dismissed" : `${seconds} seconds`;
+}
 
 type SystemSettingsSectionProps = {
   authSettings: AppAuthSettings;
-  authSettingsMessage: string;
   reviewSettings: AppReviewSettings;
-  reviewSettingsForm: ReviewSettingsForm;
-  reviewSettingsMessage: string;
+  reviewSettingsForm: AppReviewSettings;
   isUpdatingRegistrationSetting: boolean;
   isUpdatingReviewSettings: boolean;
   updateRegistrationSetting: (enabled: boolean) => void;
@@ -26,15 +22,14 @@ type SystemSettingsSectionProps = {
   onExtractionCheckoutWindowChange: (value: number) => void;
   onPdfUploadMaxSizeMbChange: (value: number) => void;
   onAuditHistoryLimitChange: (value: number) => void;
+  onNotificationDurationChange: (seconds: NotificationDurationSeconds) => void;
   updateReviewSettings: (event: FormSubmitEvent) => void;
 };
 
 export function SystemSettingsSection({
   authSettings,
-  authSettingsMessage,
   reviewSettings,
   reviewSettingsForm,
-  reviewSettingsMessage,
   isUpdatingRegistrationSetting,
   isUpdatingReviewSettings,
   updateRegistrationSetting,
@@ -43,11 +38,9 @@ export function SystemSettingsSection({
   onExtractionCheckoutWindowChange,
   onPdfUploadMaxSizeMbChange,
   onAuditHistoryLimitChange,
+  onNotificationDurationChange,
   updateReviewSettings
 }: SystemSettingsSectionProps) {
-  const authSettingsMessageIsSuccess = /saved|disabled|enabled/i.test(authSettingsMessage);
-  const reviewSettingsMessageIsSuccess = /saved/i.test(reviewSettingsMessage);
-
   return (
     <div className="viewStack">
       <section className="overviewBand">
@@ -58,17 +51,10 @@ export function SystemSettingsSection({
         </div>
       </section>
 
-      {authSettingsMessage ? (
-        <div role="status" className={authSettingsMessageIsSuccess ? "validationItem ok" : "validationItem blocked"}>
-          {authSettingsMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-          <span>{authSettingsMessage}</span>
-        </div>
-      ) : null}
-
       <section className="settingsGrid">
         <div className="panel">
           <SectionTitle icon={Clock} title="Review Settings" action="Global" />
-          <p className="subtle">Set review checkout windows, the maximum PDF upload size, and audit history retention.</p>
+          <p className="subtle">Set checkout windows, PDF upload limits, audit history retention and notification duration for all users.</p>
           <form className="inviteForm" onSubmit={updateReviewSettings}>
             <label>
               <span>Screening/full-text minutes</span>
@@ -117,6 +103,19 @@ export function SystemSettingsSection({
               />
               <small>Default: 100. Lowering this limit removes older events.</small>
             </label>
+            <label htmlFor="notification-duration">
+              <span>Notification duration</span>
+              <select
+                id="notification-duration"
+                value={reviewSettingsForm.notificationDurationSeconds}
+                disabled={isUpdatingReviewSettings}
+                onChange={(event) => onNotificationDurationChange(normalizeNotificationDurationSeconds(Number(event.target.value)))}
+              >
+                {notificationDurationOptions.map(seconds => (
+                  <option key={seconds} value={seconds}>{formatNotificationDuration(seconds)}</option>
+                ))}
+              </select>
+            </label>
             <button className="ghostButton" type="submit" disabled={isUpdatingReviewSettings}>
               {isUpdatingReviewSettings ? (
                 <>
@@ -136,13 +135,8 @@ export function SystemSettingsSection({
             <StatusRow label="Extraction" value={`${reviewSettings.extractionCheckoutWindowMinutes} min`} tone="info" />
             <StatusRow label="Audit history" value={`${reviewSettings.auditHistoryLimit} events`} tone="info" />
             <StatusRow label="PDF upload limit" value={`${reviewSettings.pdfUploadMaxSizeMb} MB`} tone="info" />
+            <StatusRow label="Notification duration" value={formatNotificationDuration(reviewSettings.notificationDurationSeconds)} tone="info" />
           </div>
-          {reviewSettingsMessage ? (
-            <div className={reviewSettingsMessageIsSuccess ? "validationItem ok" : "validationItem blocked"}>
-              {reviewSettingsMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-              <span>{reviewSettingsMessage}</span>
-            </div>
-          ) : null}
         </div>
 
         <TransactionalEmailSettings enabled={authSettings.transactionalEmailEnabled} pending={isUpdatingRegistrationSetting} onChange={updateTransactionalEmailSetting} />

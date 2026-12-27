@@ -129,7 +129,8 @@ try {
     id, isAdmin: id.startsWith('admin-'), name: `Name of ${id}`, initials: id.slice(0, 2).toUpperCase(),
     email: `${id}@example.test`, organization: `Private organization ${id}`, title: 'Reviewer',
     timezone: 'Europe/Rome', avatarColor: '#36485a', websiteTheme: 'dark', websitePalette: 'coffee',
-    websiteWidth: 'limited', passwordSalt, passwordHash, emailAuth: { sessionVersion: `session-${id}` }
+    websiteWidth: 'limited',
+    passwordSalt, passwordHash, emailAuth: { sessionVersion: `session-${id}` }
   }));
   const [admin, owner, coOwner, reviewer, peer, unrelated, solo, adminMember] = users;
   const shared = {
@@ -152,6 +153,8 @@ try {
     assert.deepEqual(ids(payload.users), ids(visible), `${label} should include only the authorized users`);
     assert.equal(payload.currentUser.email, actor.email);
     assert.equal(payload.currentUser.websitePalette, actor.websitePalette);
+    assert.ok(!('notificationDurationSeconds' in payload.currentUser));
+    assert.ok(payload.users.every(person => !('notificationDurationSeconds' in person)));
     const serialized = JSON.stringify(payload);
     assert.ok(!serialized.includes(passwordHash) && !serialized.includes(passwordSalt));
     assert.doesNotMatch(serialized, /"emailAuth"|"sessionVersion"/);
@@ -193,6 +196,26 @@ try {
     checkWorkspace(await store.getAppStateForUser(peer.id), peer, [...team, unrelated], 'overlapping teams');
     checkWorkspace(await store.getAppStateForUser(solo.id), solo, [solo], 'account without reviews');
     checkWorkspace(await store.getAppStateForUser(admin.id), admin, users, 'administrator directory');
+
+    assert.equal(initial.reviewSettings.notificationDurationSeconds, 5);
+    for (const actor of [reviewer, owner]) {
+      await assert.rejects(store.updateReviewSettingsForUser(actor.id, { notificationDurationSeconds: 0 }), { status: 403 });
+    }
+    for (const invalid of [-1, 1, 45, null, false, "0", "5", []]) {
+      await assert.rejects(store.updateReviewSettingsForUser(admin.id, { notificationDurationSeconds: invalid }), { status: 400 });
+    }
+    for (const seconds of [3, 5, 8, 12, 0]) {
+      const saved = await store.updateReviewSettingsForUser(admin.id, { notificationDurationSeconds: seconds });
+      assert.equal(saved.reviewSettings.notificationDurationSeconds, seconds);
+      assert.equal(saved.message, 'Global review settings saved.');
+      assert.equal((await store.getAppStateForUser(reviewer.id)).reviewSettings.notificationDurationSeconds, seconds);
+    }
+    await store.updateReviewSettingsForUser(admin.id, { pdfUploadMaxSizeMb: 23 });
+    for (const actor of [admin, reviewer, solo]) {
+      const snapshot = await store.getAppStateForUser(actor.id);
+      assert.equal(snapshot.reviewSettings.notificationDurationSeconds, 0, 'unrelated updates preserve the site duration');
+      assert.equal(snapshot.reviewSettings.pdfUploadMaxSizeMb, 23);
+    }
 
     // A guessed ID cannot turn an unrelated account into a teammate.
     await assert.rejects(() => store.createProjectForUser(owner.id, { title: 'Guessed ID', memberIds: [solo.id] }), { status: 400 });
@@ -274,7 +297,7 @@ try {
     assert.deepEqual(ids(state.users), ids(expected), 'PostgreSQL must scope accounts before serializing workspace data');
     for (const person of state.users) {
       if (actor.isAdmin || person.id === actor.id) continue;
-      for (const field of ['email', 'organization', 'timezone', 'websiteTheme', 'websitePalette', 'websiteWidth']) {
+      for (const field of ['email', 'organization', 'timezone', 'websiteTheme', 'websitePalette', 'websiteWidth', 'notificationDurationSeconds']) {
         assert.ok(!(field in person), `PostgreSQL serialized a collaborator's ${field}`);
       }
     }

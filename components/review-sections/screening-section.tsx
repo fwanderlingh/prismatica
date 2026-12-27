@@ -1,6 +1,6 @@
 import { ViewLink } from "@/components/navigation-link";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, Clock, FileSearch, History, ListChecks, Lock, Minus, PanelRight, XCircle } from "lucide-react";
+import { ArrowLeft, ArrowRight, CheckCircle2, Clock, FileSearch, History, ListChecks, Lock, Minus, PanelRight, XCircle } from "lucide-react";
 import type { Decision, ProjectWorkflowConflict, Study } from "@/lib/prismaData";
 import { Badge, EmptyState, ReviewReservationNotice, SectionTitle, renderDoiLink } from "@/components/prisma-review-ui";
 import type { DecisionValue } from "@/lib/workflow";
@@ -31,7 +31,6 @@ type ScreeningSectionProps = {
   currentStudy: Study;
   stageEvaluation: StageEvaluation;
   paperComments?: ReactNode;
-  screeningMessage: string;
   canRecordScreeningDecision: boolean;
   checkoutError: string;
   currentUserDecision: Decision | undefined;
@@ -66,7 +65,6 @@ export function ScreeningSection({
   currentStudy,
   stageEvaluation,
   paperComments,
-  screeningMessage,
   canRecordScreeningDecision,
   checkoutError,
   currentUserDecision,
@@ -97,10 +95,6 @@ export function ScreeningSection({
   const isSubmittingDecision = pendingScreeningDecision !== null;
   const activeDecisionValue = currentUserDecision?.decisionValue;
   const isDecisionDisabled = isSubmittingDecision || isUndoingScreeningDecision || !canRecordScreeningDecision;
-  const visibleScreeningMessage = screeningMessage;
-  const messageIsSuccess = /saved|undone/i.test(visibleScreeningMessage);
-  const messageIsError = /already|cannot|denied|duplicate|error|failed|forbidden|invalid|no longer|not found|required|unauthorized/i.test(visibleScreeningMessage);
-  const screeningMessageClassName = messageIsSuccess ? "validationItem ok" : messageIsError ? "validationItem blocked" : "validationItem warning";
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
@@ -203,12 +197,6 @@ export function ScreeningSection({
             <span>My current vote</span>
             <strong>{currentUserDecision ? formatDecision(currentUserDecision.decisionValue) : "No vote"}</strong>
           </div>
-          {visibleScreeningMessage ? (
-            <div className={screeningMessageClassName}>
-              {messageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-              <span>{visibleScreeningMessage}</span>
-            </div>
-          ) : null}
           {stageEvaluation.state === "conflict" || stageEvaluation.state === "needs_third_vote" ? (
             <div className="conflictVotesBox">
               <strong>{stageEvaluation.label}</strong>

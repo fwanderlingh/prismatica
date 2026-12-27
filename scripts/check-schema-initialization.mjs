@@ -79,6 +79,7 @@ async function checkDatabase(database) {
     const applied = await migrations();
     assert.ok(applied.rowCount > 0);
     assert.ok(applied.rows.some(row => row.name === 'project_access.sql'));
+    assert.ok(applied.rows.some(row => row.name === 'review_notification_duration.sql'));
     const indexes = await client.query(`
       SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
         AND (indexname LIKE '%_project_position_idx' OR indexname = 'workflow_events_entity_idx')
@@ -106,6 +107,8 @@ async function checkDatabase(database) {
       assert.equal(state.authSettings.transactionalEmailEnabled, false);
       assert.equal(state.users[0].name, 'Original');
       assert.equal(state.users[0].websitePalette, 'teal');
+      assert.equal(state.reviewSettings.notificationDurationSeconds, 5);
+      assert.ok(!('notificationDurationSeconds' in state.users[0]));
       assert.deepEqual(state.users[0].emailAuth, {});
       assert.equal(state.studies[0].title, 'Original title');
       return;

@@ -1,6 +1,7 @@
 import type { StoredEmailAuth } from "./serverStore";
 import fs from "fs";
 import { normalizeAuditHistoryLimit } from "./auditHistory";
+import { normalizeNotificationDurationSeconds } from "./notificationPreferences";
 import path from "path";
 import type { Pool } from "pg";
 import { getPostgresStatePool } from "./postgresState";
@@ -35,6 +36,7 @@ type StoredState = {
     extractionCheckoutWindowMinutes?: number;
     pdfUploadMaxSizeMb?: number;
     auditHistoryLimit?: number;
+    notificationDurationSeconds?: number;
   };
   users?: StoredUserRecord[];
 };
@@ -162,24 +164,26 @@ async function upsertReviewSettings(
   screeningCheckoutWindowMinutes: number,
   extractionCheckoutWindowMinutes: number,
   pdfUploadMaxSizeMb: number,
-  auditHistoryLimit: number
+  auditHistoryLimit: number,
+  notificationDurationSeconds: number | null
 ) {
   await client.query(
     `
       INSERT INTO review_settings (
         id, screening_checkout_window_minutes,
-        extraction_checkout_window_minutes, pdf_upload_max_size_mb, audit_history_limit, updated_at
+        extraction_checkout_window_minutes, pdf_upload_max_size_mb, audit_history_limit, notification_duration_seconds, updated_at
       )
-      VALUES (1, $1, $2, $3, $4, NOW())
+      VALUES (1, $1, $2, $3, $4, COALESCE($5::smallint, 5), NOW())
       ON CONFLICT (id)
       DO UPDATE SET
         screening_checkout_window_minutes = EXCLUDED.screening_checkout_window_minutes,
         extraction_checkout_window_minutes = EXCLUDED.extraction_checkout_window_minutes,
         pdf_upload_max_size_mb = EXCLUDED.pdf_upload_max_size_mb,
         audit_history_limit = EXCLUDED.audit_history_limit,
+        notification_duration_seconds = COALESCE($5, review_settings.notification_duration_seconds),
         updated_at = NOW()
     `,
-    [screeningCheckoutWindowMinutes, extractionCheckoutWindowMinutes, pdfUploadMaxSizeMb, auditHistoryLimit]
+    [screeningCheckoutWindowMinutes, extractionCheckoutWindowMinutes, pdfUploadMaxSizeMb, auditHistoryLimit, notificationDurationSeconds]
   );
 }
 
@@ -233,7 +237,10 @@ export async function syncReviewSettingsToPostgres() {
     screeningCheckoutWindowMinutes,
     extractionCheckoutWindowMinutes,
     pdfUploadMaxSizeMb,
-    normalizeAuditHistoryLimit(state.reviewSettings?.auditHistoryLimit)
+    normalizeAuditHistoryLimit(state.reviewSettings?.auditHistoryLimit),
+    state.reviewSettings?.notificationDurationSeconds === undefined
+      ? null
+      : normalizeNotificationDurationSeconds(state.reviewSettings.notificationDurationSeconds)
   );
 }
 

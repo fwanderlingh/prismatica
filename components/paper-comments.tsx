@@ -2,6 +2,7 @@
 
 import { MessageSquare, Pencil, Plus, Save } from "lucide-react";
 import { useEffect, useId, useSyncExternalStore } from "react";
+import { useNotifications } from "@/components/notifications";
 import type { AppUser, Study } from "@/lib/prismaData";
 
 export type SavePaperComment = (projectId: string, studyId: string, comment: string) => Promise<void>;
@@ -20,7 +21,6 @@ type CommentDraft = {
   isEditing: boolean;
   isSaving: boolean;
   error: string;
-  notice: string;
 };
 
 // Keep in-progress comments available when moving between papers or review stages.
@@ -40,7 +40,7 @@ function updateDraft(key: string, draft: CommentDraft) {
 }
 
 function initialDraft(text: string): CommentDraft {
-  return { text, baseline: text, sourceText: text, isEditing: false, isSaving: false, error: "", notice: "" };
+  return { text, baseline: text, sourceText: text, isEditing: false, isSaving: false, error: "" };
 }
 
 function commentDate(value: string, timezone: string) {
@@ -56,6 +56,7 @@ function commentDate(value: string, timezone: string) {
 }
 
 export function PaperComments({ projectId, study, currentUser, onSaveComment }: PaperCommentsProps) {
+  const { notify } = useNotifications();
   const id = useId();
   const draftKey = JSON.stringify([projectId, study.id, currentUser.id]);
   const ownComment = study.comments?.find((comment) => comment.userId === currentUser.id);
@@ -81,20 +82,19 @@ export function PaperComments({ projectId, study, currentUser, onSaveComment }: 
       ...currentDraft,
       text: wasUnchanged ? savedText : currentDraft.text,
       baseline: savedText,
-      sourceText: savedText,
-      notice: ""
+      sourceText: savedText
     });
   }, [draftKey, savedText]);
 
   function editComment() {
     const currentDraft = commentDrafts.get(draftKey) ?? initialDraft(savedText);
-    updateDraft(draftKey, { ...currentDraft, isEditing: true, error: "", notice: "" });
+    updateDraft(draftKey, { ...currentDraft, isEditing: true, error: "" });
   }
 
   function cancelEditing() {
     const currentDraft = commentDrafts.get(draftKey) ?? initialDraft(savedText);
     if (currentDraft.isSaving) return;
-    updateDraft(draftKey, { ...currentDraft, text: currentDraft.baseline, isEditing: false, error: "", notice: "" });
+    updateDraft(draftKey, { ...currentDraft, text: currentDraft.baseline, isEditing: false, error: "" });
   }
 
   async function saveComment() {
@@ -103,7 +103,7 @@ export function PaperComments({ projectId, study, currentUser, onSaveComment }: 
     if (!currentDraft.isEditing || currentDraft.isSaving || text === currentDraft.baseline) {
       return;
     }
-    updateDraft(draftKey, { ...currentDraft, isSaving: true, error: "", notice: "" });
+    updateDraft(draftKey, { ...currentDraft, isSaving: true, error: "" });
     try {
       await onSaveComment(projectId, study.id, text);
       const latestDraft = commentDrafts.get(draftKey) ?? currentDraft;
@@ -114,16 +114,15 @@ export function PaperComments({ projectId, study, currentUser, onSaveComment }: 
         sourceText: text,
         isEditing: latestDraft.text.trim() !== text,
         isSaving: false,
-        error: "",
-        notice: text ? "Comment saved." : "Comment removed."
+        error: ""
       });
+      notify({ status: "success", message: text ? "Comment saved." : "Comment removed." }, "paper-comment");
     } catch (saveError) {
       const latestDraft = commentDrafts.get(draftKey) ?? currentDraft;
       updateDraft(draftKey, {
         ...latestDraft,
         isSaving: false,
-        error: saveError instanceof Error ? saveError.message : "Could not save your comment. Your draft is still available.",
-        notice: ""
+        error: saveError instanceof Error ? saveError.message : "Could not save your comment. Your draft is still available."
       });
     }
   }
@@ -149,7 +148,7 @@ export function PaperComments({ projectId, study, currentUser, onSaveComment }: 
               placeholder="Add a comment for the other reviewers…"
               aria-describedby={`${id}-hint${draft.error ? ` ${id}-error` : ""}`}
               disabled={draft.isSaving}
-              onChange={(event) => updateDraft(draftKey, { ...draft, text: event.target.value, error: "", notice: "" })}
+              onChange={(event) => updateDraft(draftKey, { ...draft, text: event.target.value, error: "" })}
             />
             <div className="paperCommentActions">
               <button type="button" className="primaryButton" disabled={draft.isSaving || !isDirty} onClick={() => { void saveComment(); }}>
@@ -158,7 +157,7 @@ export function PaperComments({ projectId, study, currentUser, onSaveComment }: 
               </button>
               <button type="button" className="ghostButton" disabled={draft.isSaving} onClick={cancelEditing}>Cancel</button>
               <span className="paperCommentStatus" role="status" aria-live="polite">
-                {draft.isSaving ? "Saving your comment…" : isDirty ? "Unsaved comment" : draft.notice}
+                {draft.isSaving ? "Saving your comment…" : isDirty ? "Unsaved comment" : null}
               </span>
             </div>
             {draft.baseline ? <p className="paperCommentHelp">Clear the text and save to remove your comment.</p> : null}
@@ -177,7 +176,6 @@ export function PaperComments({ projectId, study, currentUser, onSaveComment }: 
               </div>
             </div>
             {draft.baseline ? <p className="paperCommentText">{draft.baseline}</p> : <p className="paperCommentHelp">No comment yet.</p>}
-            {draft.notice ? <p className="paperCommentStatus" role="status" aria-live="polite">{draft.notice}</p> : null}
           </article>
         )}
         {otherComments.map((comment) => {

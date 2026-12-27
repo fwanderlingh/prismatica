@@ -1,10 +1,9 @@
 import { ViewLink } from "@/components/navigation-link";
-import { Activity, AlertTriangle, Check, ChevronRight, LayoutDashboard, Settings, Trash2 } from "lucide-react";
+import { Activity, ChevronRight, LayoutDashboard, Settings, Trash2 } from "lucide-react";
 import type { AppUser, ReviewProject, ViewKey } from "@/lib/prismaData";
 import { Badge, SectionTitle } from "@/components/prisma-review-ui";
 
 type AdminReviewsSectionProps = {
-  dashboardMessage: string;
   websiteVisitCount: number | null;
   websiteVisitCountLoading: boolean;
   projects: ReviewProject[];
@@ -17,7 +16,6 @@ type AdminReviewsSectionProps = {
 };
 
 export function AdminReviewsSection({
-  dashboardMessage,
   websiteVisitCount,
   websiteVisitCountLoading,
   projects,
@@ -37,15 +35,6 @@ export function AdminReviewsSection({
           <p className="subtle">Inspect every review workspace, open settings, and remove obsolete or spam projects.</p>
         </div>
       </section>
-
-      {dashboardMessage ? (
-        <section className="panel">
-          <div className={dashboardMessage.startsWith("Deleted review") ? "validationItem ok" : "validationItem blocked"}>
-            {dashboardMessage.startsWith("Deleted review") ? <Check size={17} /> : <AlertTriangle size={17} />}
-            <span>{dashboardMessage}</span>
-          </div>
-        </section>
-      ) : null}
 
       <section className="panel">
         <SectionTitle icon={Activity} title="Website Activity" action="Aggregate" />

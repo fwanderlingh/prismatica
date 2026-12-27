@@ -252,7 +252,7 @@ try {
   const sectionProps = ({ counts, consistency }, overrides = {}) => ({
     recordsIdentified: counts.recordsIdentifiedDatabase + counts.recordsIdentifiedRegisters + counts.recordsIdentifiedOther,
     activeCounts: counts, reportsExcludedTotal: Object.values(counts.reportsExcludedWithReasons).reduce((sum, count) => sum + count, 0),
-    exportConsistency: consistency, exportMessage: "", isExportingConsensusCsv: false, canExportExtractionCsv: true, exportUnavailableReasons: [],
+    exportConsistency: consistency, isExportingConsensusCsv: false, canExportExtractionCsv: true, exportUnavailableReasons: [],
     downloadConsensusExtractionCsv: noop, formatNumber: String,
     onOpenScreeningStudy: id => openedStudyId = id, onOpenReport: id => openedReportId = id,
     canOpenScreeningStudy: () => true, canOpenReport: () => true, ...overrides
@@ -339,16 +339,41 @@ try {
   assert.equal(nodes(readonlyCorrections).filter(node => node.type === 'form').length, 0);
   assert.match(renderToStaticMarkup(React.createElement(ExclusionReasonCorrections, { ...correctionProps, canCorrect: false })), /project owner or administrator/);
   assert.equal(ExclusionReasonCorrections({ ...correctionProps, issues: [] }), null);
-  const correctionStatus = message => nodes(ExclusionReasonCorrections({ ...correctionProps, message })).find(node => node.props?.role === 'status');
-  assert.equal(correctionStatus('Exclusion reason corrected. The report remains excluded and its review history is preserved.').props.className, 'validationItem ok');
-  assert.equal(correctionStatus('This report already has valid exclusion reasons.').props.className, 'validationItem ok');
-  assert.equal(correctionStatus('Exclusion reasons can only be corrected for a report excluded at full text.').props.className, 'validationItem blocked', 'an error containing corrected must not be styled as success');
-  assert.equal(correctionStatus('The review changed while saving. Please try again.').props.className, 'validationItem blocked');
+  // The correction panel can disappear on success. Its save handler must notify independently of the rendered issues.
+  const babel = require("next/dist/compiled/babel/bundle");
+  const appSource = fs.readFileSync(path.join(root, "components/prisma-review-app.tsx"), "utf8");
+  const appProgram = babel.parser().parse(appSource, { sourceType: "module", plugins: ["typescript", "jsx"] }).program;
+  const app = appProgram.body.map(node => node.declaration ?? node).find(node => node.id?.name === "PrismaReviewApp");
+  const handler = app.body.body.find(node => node.type === "FunctionDeclaration" && node.id.name === "correctExclusionReason");
+  const correctionCode = babel.core().transformSync(appSource.slice(handler.start, handler.end), {
+    filename: "reason-correction.ts", configFile: false, babelrc: false, presets: [babel.presetTypescript()]
+  }).code;
+  for (const [status, message] of [
+    ["success", "Exclusion reason corrected. The report remains excluded and its review history is preserved."],
+    ["success", "This report already has valid exclusion reasons."],
+    ["error", "Exclusion reasons can only be corrected for a report excluded at full text."],
+    ["error", "The review changed while saving. Please try again."]
+  ]) {
+    const notifications = [], pending = [];
+    const scope = {
+      selectedProject: reasonProject, pendingReasonCorrectionReportId: "", canCorrectExclusionReasons: true,
+      setPendingReasonCorrectionReportId: id => pending.push(id), notify: feedback => notifications.push(feedback),
+      applyAppState: noop, getErrorMessage: error => error.message,
+      async apiRequest() {
+        if (status === "error") throw new Error(message);
+        return { message };
+      }
+    };
+    const correct = new Function(...Object.keys(scope), `${correctionCode}\nreturn correctExclusionReason;`)(...Object.values(scope));
+    await correct(reasonReports[1].id, "Not in English");
+    assert.deepEqual(notifications, [{ status, message }], "the request outcome determines the notification color, even for an error containing 'corrected'");
+    assert.deepEqual(pending, [reasonReports[1].id, ""]);
+  }
   const emptyFullTextHtml = renderToStaticMarkup(React.createElement(NavigationProvider, { projectId: project.id }, React.createElement(FullTextSection, {
     hasProjectSeedData: false, phaseProgress: { percent: 100, label: '100% full-text completed' },
     projectReportQueue: [], totalFullTextReportCount: reasonReports.length, activeReport: reasonReports[0],
     decisions: reasonVotes, selectedProject: reasonProject, currentUser: { id: reasonProject.ownerId },
-    fullTextMessage: '', checkoutError: '', setActiveReportId: noop, setFullTextMessage: noop,
+    checkoutError: '', setActiveReportId: noop,
     pdfInputRef: { current: null }, pendingFullTextAction: null, uploadReportPdf: noop,
     updateFullTextReport: noop, formatDecision: String, formatConflictResolutionHint: String,
     decisionTone: () => 'neutral', fullTextReason: '', setFullTextReason: noop,

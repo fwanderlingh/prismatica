@@ -30,7 +30,7 @@ try {
       typeRoots: [path.join(root, "node_modules/@types")], rootDir: root, outDir: temp,
       paths: { "@/*": [path.join(root, "*")] }
     },
-    files: [path.join(root, "components/prisma-review-ui.tsx")]
+    files: [path.join(root, "components/notifications.tsx")]
   }));
   execFileSync(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "-p", config], { stdio: "inherit" });
   Module._resolveFilename = function(name, parent, ...args) {
@@ -39,7 +39,7 @@ try {
   };
   const React = require("react");
   const { renderToStaticMarkup } = require("react-dom/server");
-  const { FeedbackNotice } = require(path.join(temp, "components/prisma-review-ui.js"));
+  const { createNotificationQueue, FeedbackNotice, NotificationStack } = require(path.join(temp, "components/notifications.js"));
   const render = feedback => renderToStaticMarkup(React.createElement(FeedbackNotice, { feedback }));
 
   await check("empty feedback does not create a notification", () => assert.equal(render(null), ""));
@@ -89,35 +89,98 @@ try {
     }).code;
     return new Function(...Object.keys(scope), code)(...Object.values(scope));
   }
-  await check("team and import sections receive and render explicit feedback", () => {
-    for (const [component, file, prop] of [
-      ["SettingsSection", "settings-section", "teamFeedback"],
-      ["ImportEditorSection", "import-editor-section", "importDetailFeedback"]
+  const selectedProject = { id: "review-one", title: "Example review", ownerIds: ["owner"], memberIds: ["owner", "existing-user"] };
+  await check("notifications stay outside the active review panel and wait for password dialogs", () => {
+    assert.ok(appProps.has("NotificationStack"));
+    for (const [component, prop] of [
+      ["SettingsSection", "teamFeedback"], ["ImportEditorSection", "importDetailFeedback"],
+      ["ProfileSection", "accountMessage"], ["DashboardSection", "dashboardMessage"]
     ]) {
-      const attribute = appProps.get(component)?.find(item => item.name?.name === prop);
-      const expression = attribute?.value?.expression;
-      assert.ok(expression, `${component} receives its feedback state`);
-      const selectFeedback = new Function(prop, "selectedProject", "batch", `return ${source.slice(expression.start, expression.end)};`);
-      const feedback = { status: "success", message: "Saved", projectId: "review-one", importId: "batch-one" };
-      assert.equal(selectFeedback(feedback, { id: "review-one" }, { id: "batch-one" }), feedback);
-      assert.equal(selectFeedback(feedback, { id: "another-review" }, { id: "batch-one" }), null,
-        `${component} hides feedback left over from another project`);
-      if (component === "ImportEditorSection") {
-        assert.equal(selectFeedback(feedback, { id: "review-one" }, { id: "another-batch" }), null,
-          "import editor hides feedback left over from another batch");
-      }
-      const section = fs.readFileSync(path.join(root, `components/review-sections/${file}.tsx`), "utf8");
-      let noticeFeedback;
-      visit(parse(section), node => {
-        if (node.type === "JSXOpeningElement" && node.name?.name === "FeedbackNotice") {
-          noticeFeedback = node.attributes.find(item => item.name?.name === "feedback")?.value?.expression?.name;
-        }
-      });
-      assert.equal(noticeFeedback, prop, `${component} renders the shared notification`);
+      assert.ok(appProps.has(component));
+      assert.ok(!appProps.get(component).some(item => item.name?.name === prop));
     }
+    const items = ["pending", "warning", "error", "success"].map((status, id) => ({ status, id, message: "Notice " + id }));
+    const stack = (suspended, list = items) => {
+      const queue = createNotificationQueue();
+      list.forEach(item => queue.notify(item));
+      return renderToStaticMarkup(React.createElement(NotificationStack, { queue, durationSeconds: 5, suspended }));
+    };
+    assert.equal(stack(true), "");
+    assert.equal(stack(false, []), "");
+    const markup = stack(false);
+    assert.equal(markup.match(/aria-label="Dismiss notification"/g)?.length, 3);
+    assert.match(markup, /Notice 1.*Notice 2.*Notice 3/);
+    assert.doesNotMatch(markup, /Notice 0/);
+    assert.match(markup, /role="alert"/);
   });
 
-  const selectedProject = { id: "review-one", title: "Example review", memberIds: ["existing-user"] };
+  await check("queue updates replace pending cards, deduplicate results and isolate logins", () => {
+    const queue = createNotificationQueue(), nextLogin = createNotificationQueue();
+    let changes = 0;
+    const stop = queue.subscribe(() => { changes++; });
+    queue.notify({ status: "success", message: "  " });
+    assert.equal(changes, 0);
+    queue.notify({ status: "pending", message: "Saving..." }, "team");
+    const pending = queue.getSnapshot()[0];
+    const saved = { status: "success", message: "Saved." };
+    queue.notify(saved, "team");
+    assert.equal(queue.getSnapshot().length, 1);
+    assert.equal(queue.getSnapshot()[0].status, "success");
+    queue.dismiss(pending.id);
+    assert.equal(queue.getSnapshot().length, 1, "an old timer cannot remove the replacement");
+    const failure = { status: "error", message: "Upload failed." };
+    queue.notify(failure);
+    queue.notify(failure);
+    assert.equal(queue.getSnapshot().length, 2);
+    const count = changes;
+    stop();
+    queue.dismiss(queue.getSnapshot()[0].id);
+    assert.equal(queue.getSnapshot().length, 1);
+    assert.equal(changes, count);
+    assert.deepEqual(nextLogin.getSnapshot(), []);
+  });
+
+  await check("pending feedback is replaced within its own project and batch", () => {
+    const calls = [];
+    const scope = { selectedProject, selectedImportId: "batch-one", notify: (...args) => calls.push(args) };
+    const team = handler("setTeamFeedback", scope);
+    const imports = handler("setImportDetailFeedback", scope);
+    const otherTeam = handler("setTeamFeedback", { ...scope, selectedProject: { id: "review-two" } });
+    const pending = { status: "pending", message: "Saving..." };
+    const saved = { status: "success", message: "Saved" };
+    team(pending);
+    team(saved);
+    imports(pending);
+    imports(saved);
+    imports(saved, "batch-two");
+    otherTeam(saved);
+    assert.deepEqual(calls.map(([item]) => item), [pending, saved, pending, saved, saved, saved]);
+    const keys = calls.map(([, key]) => key);
+    assert.equal(keys[0], keys[1]);
+    assert.equal(keys[2], keys[3]);
+    assert.equal(new Set(keys).size, 4);
+  });
+
+  for (const [action, message] of [
+    ["toggleProjectOwner", "Test User is now an owner."],
+    ["removeUserFromProject", "Test User removed from Example review."]
+  ]) {
+    await check(action + " replaces pending feedback with a visible result", async () => {
+      const cards = [];
+      const scope = {
+        selectedProject, users: [{ id: "existing-user", name: "Test User" }], currentUser: { id: "owner" },
+        window: { confirm: () => true }, setTeamRolePendingUserId() {}, setTeamRemovePendingUserId() {},
+        apiRequest: async () => ({}), applyAppState() {}, getErrorMessage: error => error.message,
+        notify: (feedback, group) => cards.push({ feedback, group })
+      };
+      scope.setTeamFeedback = handler("setTeamFeedback", scope);
+      scope.updateProjectMembers = handler("updateProjectMembers", scope);
+      await handler(action, scope)("existing-user");
+      assert.deepEqual(cards.map(card => card.feedback.status), ["pending", "success"]);
+      assert.equal(cards[0].group, cards[1].group);
+      assert.equal(cards[1].feedback.message, message);
+    });
+  }
   const event = { preventDefault() {} };
   function deferred() {
     let resolve, reject;

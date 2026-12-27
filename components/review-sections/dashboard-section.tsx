@@ -11,7 +11,6 @@ type DashboardSectionProps = {
   currentUser: AppUser;
   userProjects: ReviewProject[];
   users: WorkspaceUser[];
-  dashboardMessage: string;
   getProjectPhaseProgress: (project: ReviewProject) => ProjectPhaseProgress;
   formatProjectPhase: (stage: ReviewProject["stage"]) => string;
   projectPhaseBadgeTone: (stage: ReviewProject["stage"]) => "success" | "warning" | "danger" | "info" | "neutral";
@@ -50,7 +49,6 @@ export function DashboardSection({
   currentUser,
   userProjects,
   users,
-  dashboardMessage,
   getProjectPhaseProgress,
   formatProjectPhase,
   projectPhaseBadgeTone,
@@ -102,14 +100,6 @@ export function DashboardSection({
           </button>
         ) : null}
       </section>
-
-      {dashboardMessage ? (
-        <section className="panel">
-          <div className={dashboardMessage.startsWith("Deleted review") ? "validationItem ok" : "validationItem blocked"}>
-            <span>{dashboardMessage}</span>
-          </div>
-        </section>
-      ) : null}
 
       {userProjects.length > 0 ? (
       <section id="review-projects" className={`reviewGrid${isRowView ? " reviewRows" : ""}`}>

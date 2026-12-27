@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react";
 import type { Study, ViewKey } from "@/lib/prismaData";
 import { formatReviewDateTime } from "@/lib/reviewDisplay";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, ArrowLeft, Check, Eye, RotateCcw } from "lucide-react";
+import { ArrowLeft, Eye, RotateCcw } from "lucide-react";
 import { Badge, EmptyState, SectionTitle, renderDoiLink } from "@/components/prisma-review-ui";
 
 export type ReviewedQueueItem = {
@@ -31,7 +31,6 @@ type ReviewedItemsSectionProps = {
   items: ReviewedQueueItem[];
   statusFilters?: { value: string; label: string }[];
   filterLabel?: string;
-  message: string;
   pendingItemId: string;
   actionLabel: string;
   onOpenQueue: () => void;
@@ -52,7 +51,6 @@ export function ReviewedItemsSection({
   items,
   statusFilters,
   filterLabel = "Status",
-  message,
   pendingItemId,
   actionLabel,
   onOpenQueue,
@@ -64,9 +62,6 @@ export function ReviewedItemsSection({
   const visibleItems = statusFilters && statusFilter !== "all"
     ? items.filter((item) => item.filterValue === statusFilter)
     : items;
-  const messageIsSuccess = /returned|queue|saved|updated/i.test(message);
-  const messageIsError = /already|cannot|denied|duplicate|error|failed|forbidden|invalid|no longer|not found|required|unauthorized/i.test(message);
-  const messageClassName = messageIsSuccess ? "validationItem ok" : messageIsError ? "validationItem blocked" : "validationItem muted";
 
   return (
     <div className="viewStack">
@@ -83,13 +78,6 @@ export function ReviewedItemsSection({
           </ViewLink>
         </div>
       </section>
-
-      {message ? (
-        <div className={messageClassName}>
-          {messageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-          <span>{message}</span>
-        </div>
-      ) : null}
 
       {children}
       <section className="panel">

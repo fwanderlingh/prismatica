@@ -81,9 +81,9 @@ function normalizeUser(user, index) {
 }
 
 async function ensureSchema(client) {
-  const schemaPath = path.resolve("db/users_preferences.sql");
-  const sql = fs.readFileSync(schemaPath, "utf8");
-  await client.query(sql);
+  for (const migration of ["users_preferences.sql", "review_notification_duration.sql"]) {
+    await client.query(fs.readFileSync(path.resolve("db", migration), "utf8"));
+  }
 }
 
 async function migrateAuthSettings(client, authSettings) {
@@ -115,18 +115,20 @@ async function migrateReviewSettings(client, reviewSettings) {
     `
       INSERT INTO review_settings (
         id, screening_checkout_window_minutes,
-        extraction_checkout_window_minutes, pdf_upload_max_size_mb, audit_history_limit, updated_at
+        extraction_checkout_window_minutes, pdf_upload_max_size_mb, audit_history_limit, notification_duration_seconds, updated_at
       )
-      VALUES (1, $1, $2, $3, $4, NOW())
+      VALUES (1, $1, $2, $3, $4, COALESCE($5::smallint, 5), NOW())
       ON CONFLICT (id)
       DO UPDATE SET
         screening_checkout_window_minutes = EXCLUDED.screening_checkout_window_minutes,
         extraction_checkout_window_minutes = EXCLUDED.extraction_checkout_window_minutes,
         pdf_upload_max_size_mb = EXCLUDED.pdf_upload_max_size_mb,
         audit_history_limit = EXCLUDED.audit_history_limit,
+        notification_duration_seconds = COALESCE($5, review_settings.notification_duration_seconds),
         updated_at = NOW()
     `,
-    [screeningCheckoutWindowMinutes, extractionCheckoutWindowMinutes, pdfUploadMaxSizeMb, auditHistoryLimit]
+    [screeningCheckoutWindowMinutes, extractionCheckoutWindowMinutes, pdfUploadMaxSizeMb, auditHistoryLimit,
+      reviewSettings.notificationDurationSeconds ?? null]
   );
 }
 

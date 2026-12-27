@@ -132,9 +132,12 @@ try {
   await checkExistingRows('registration setting', ['auth_settings/1'], () =>
     store.updateAuthSettingsForUser(admin, { registrationEnabled: false }));
   assert.equal((await one('SELECT registration_enabled FROM auth_settings')).registration_enabled, false);
+  await checkExistingRows('site notification duration', ['review_settings/1'], () =>
+    store.updateReviewSettingsForUser(admin, { notificationDurationSeconds: 0 }));
   await checkExistingRows('upload setting', ['review_settings/1'], () =>
     store.updateReviewSettingsForUser(admin, { pdfUploadMaxSizeMb: 23 }));
   assert.equal((await one('SELECT pdf_upload_max_size_mb FROM review_settings')).pdf_upload_max_size_mb, 23);
+  assert.equal((await one('SELECT notification_duration_seconds FROM review_settings')).notification_duration_seconds, 0);
   await assert.rejects(store.updateAuthSettingsForUser(owner, { registrationEnabled: true }), { status: 403 });
 
   // The settings snapshot must not clobber another administrator's edit or

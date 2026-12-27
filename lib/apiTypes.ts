@@ -13,6 +13,7 @@ import type {
   WorkflowEvent,
   WorkspaceUser
 } from "./prismaData";
+import type { NotificationDurationSeconds } from "./notificationPreferences";
 
 export type DecisionActionPayload = {
   studyId: string;
@@ -49,6 +50,7 @@ export type AppAuthSettings = {
 };
 
 export type AppReviewSettings = {
+  notificationDurationSeconds: NotificationDurationSeconds;
   screeningCheckoutWindowMinutes: number;
   extractionCheckoutWindowMinutes: number;
   pdfUploadMaxSizeMb: number;

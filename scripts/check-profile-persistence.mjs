@@ -85,6 +85,7 @@ try {
     'SELECT xmin::text AS revision, * FROM app_users WHERE id = $1', [id]
   )).rows[0];
   assert.equal((await readUser()).website_palette, 'teal');
+  assert.ok(!('notification_duration_seconds' in await readUser()), 'new installations have no per-user duration column');
   const staleSnapshot = await postgresState.runPostgresStateIo('read');
   await client.query("ALTER TABLE app_users ADD CONSTRAINT test_title CHECK (title <> 'Rejected')");
 
@@ -116,12 +117,15 @@ try {
   ]);
   assert.equal(palette.currentUser.websitePalette, 'coffee');
   assert.equal(width.currentUser.websiteWidth, 'full');
+  assert.ok(!('notificationDurationSeconds' in (await update({ notificationDurationSeconds: 0 })).currentUser));
+  assert.deepEqual(await readUser(admin.id), peer);
   const { currentUser } = await update({ name: ' Ada Lovelace ', organization: ' Lab ', title: ' Lead ' });
   assert.equal(currentUser.initials, 'AL');
   for (const key of ['emailAuth', 'passwordHash', 'passwordSalt']) assert.equal(key in currentUser, false);
   const profile = await readUser();
   assert.deepEqual([profile.name, profile.organization, profile.title, profile.initials], ['Ada Lovelace', 'Lab', 'Lead', 'AL']);
   assert.deepEqual([profile.website_theme, profile.website_palette, profile.website_width], ['dark', 'coffee', 'full']);
+  assert.ok(!('notificationDurationSeconds' in currentUser));
   assert.deepEqual(profile.email_auth, reviewer.emailAuth);
   assert.equal(profile.password_hash, reviewer.passwordHash);
   assert.equal(profile.password_salt, passwordSalt);
@@ -159,6 +163,7 @@ try {
   assert.deepEqual(await readUser(), changed);
   await assert.rejects(() => store.loginUser(reviewer.email, password), { status: 401 });
   assert.deepEqual((await store.loginUser(reviewer.email, newPassword)).currentUser, currentUser);
+  assert.equal((await store.getAppStateForUser(reviewer.id)).reviewSettings.notificationDurationSeconds, 5);
   console.log('PostgreSQL profile checks passed for preferences, profile edits, password rotation and isolated writes.');
 } finally {
   await postgresState?.closePostgresStatePool();

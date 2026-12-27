@@ -223,7 +223,7 @@ try {
           stage, userId: reviewer, userName: "Reviewer one", decisionValue: "include", isCurrent: true, createdAt: "same localized timestamp" };
         const payload = { projects: [project], studies: outcome === "other-work" ? [study, nextStudy] : [study],
           reports: outcome === "other-work" ? [report, nextReport] : [report], decisions: [ownVote], dedupCandidates: [] };
-        const selected = [], applied = [], messages = [], saved = [], requests = [], pending = [];
+        const selected = [], applied = [], notifications = [], saved = [], requests = [], pending = [];
         const noop = () => {};
         const scope = {
           ...selectors, activeScreeningStudies: [study], selectedProject: project, currentStudy: study, activeReport: report,
@@ -233,7 +233,7 @@ try {
           apiRequest: async (url, init) => { requests.push({ url, method: init.method, body: JSON.parse(init.body) }); return payload; },
           applyAppState: value => applied.push(value), formatDecision: String,
           setPendingScreeningDecision: value => pending.push(value), setPendingFullTextAction: value => pending.push(value),
-          setScreeningMessage: value => messages.push(value), setFullTextMessage: value => messages.push(value),
+          notify: feedback => notifications.push(feedback),
           setScreeningNote: noop, setDecisionActions: noop, setSelectedScreeningStudyId: value => selected.push(value),
           setActiveReportId: value => selected.push(value), setSavedQueueDecision: value => saved.push(value)
         };
@@ -246,7 +246,7 @@ try {
         assert.equal(requests.length, 1);
         assert.equal(requests[0].method, isFullText ? "PATCH" : "POST");
         assert.equal(pending.at(-1), null);
-        assert.equal(messages.at(-1), isFullText ? "Full-text decision saved." : "Saved include decision.");
+        assert.deepEqual(notifications, [{ status: "success", message: isFullText ? "Full-text decision saved." : "Saved include decision." }]);
       });
     }
   }

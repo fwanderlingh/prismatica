@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, LogOut, Settings, UserCircle } from "lucide-react";
+import { Check, LogOut, Settings, UserCircle } from "lucide-react";
 import { type AppUser, type WebsitePalette, type WebsiteTheme, type WebsiteWidth } from "@/lib/prismaData";
 import { SectionTitle, StatusRow } from "@/components/prisma-review-ui";
 
@@ -33,8 +33,6 @@ type ProfileSectionProps = {
   onAccountPaletteChange: (value: WebsitePalette) => void;
   onAccountThemeChange: (value: WebsiteTheme) => void;
   onAccountWidthChange: (value: WebsiteWidth) => void;
-  accountMessage: string;
-  accountMessageTarget: ProfileSaveAction;
   pendingAccountAction: ProfileSaveAction | null;
 };
 
@@ -52,14 +50,11 @@ export function ProfileSection({
   onAccountPaletteChange,
   onAccountThemeChange,
   onAccountWidthChange,
-  accountMessage,
-  accountMessageTarget,
   pendingAccountAction
 }: ProfileSectionProps) {
   const isSavingAccount = pendingAccountAction === "account";
   const isSavingPreferences = pendingAccountAction === "preferences";
   const isSavingProfile = pendingAccountAction !== null || isSigningOut;
-  const accountMessageIsSuccess = accountMessage === "Account details saved." || accountMessage === "Preferences saved.";
 
   return (
     <div className="viewStack">
@@ -138,12 +133,6 @@ export function ProfileSection({
             <div className="profileRows">
               <StatusRow label="Timezone" value={currentUser.timezone} tone="secure" />
             </div>
-            {accountMessage && accountMessageTarget === "account" ? (
-              <div className={accountMessageIsSuccess ? "validationItem ok" : "validationItem blocked"}>
-                {accountMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-                <span>{accountMessage}</span>
-              </div>
-            ) : null}
             <button className="primaryButton" type="submit" disabled={isSavingProfile}>
               {isSavingAccount ? <span className="inlineSpinner" aria-hidden="true" /> : <Check size={17} />}
               {isSavingAccount ? "Saving..." : "Save Account"}
@@ -153,7 +142,7 @@ export function ProfileSection({
 
         <section className="panel">
           <SectionTitle icon={Settings} title="Profile Preferences" action="Interface" />
-          <p className="subtle">Changes preview here immediately. Save Preferences to keep them when you leave this page.</p>
+          <p className="subtle">Theme, appearance and width preview immediately. Select Save Preferences to keep your changes.</p>
           <form className="accountForm" aria-busy={isSavingPreferences} onSubmit={(event) => updateAccount(event, "preferences")}>
             <label>
               <span>Website theme</span>
@@ -189,12 +178,6 @@ export function ProfileSection({
                 <option value="full">Full Width</option>
               </select>
             </label>
-            {accountMessage && accountMessageTarget === "preferences" ? (
-              <div className={accountMessageIsSuccess ? "validationItem ok" : "validationItem blocked"}>
-                {accountMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-                <span>{accountMessage}</span>
-              </div>
-            ) : null}
             <button className="primaryButton" type="submit" disabled={isSavingProfile}>
               {isSavingPreferences ? <span className="inlineSpinner" aria-hidden="true" /> : <Check size={17} />}
               {isSavingPreferences ? "Saving..." : "Save Preferences"}

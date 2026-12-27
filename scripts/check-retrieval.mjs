@@ -104,11 +104,11 @@ try {
   }
   for (const fails of [false, true]) {
     reset();
-    const activeReport = { ...report }, requests = [], pending = [], messages = [], localSelections = [], moved = [];
+    const activeReport = { ...report }, requests = [], pending = [], notifications = [], localSelections = [], moved = [];
     let saving;
     const save = handler(appSource, saveNode, {
       activeReport, selectedProject: project,
-      setPendingFullTextAction: value => pending.push(value), setFullTextMessage: value => messages.push(value),
+      setPendingFullTextAction: value => pending.push(value), notify: feedback => notifications.push(feedback),
       apiRequest: async (url, init) => {
         requests.push({ url, method: init.method, body: JSON.parse(init.body) });
         if (fails) throw new Error('Retrieval status could not be saved.');
@@ -119,7 +119,7 @@ try {
       getErrorMessage: error => error.message
     });
     const select = handler(sectionSource, changeNode, {
-      activeReport, setFullTextMessage: value => messages.push(value),
+      activeReport,
       setRetrievalStatus: value => localSelections.push(value),
       updateFullTextReport: input => { saving = save(input); }
     });
@@ -129,7 +129,9 @@ try {
     assert.deepEqual(localSelections, [], 'the selection waits for server confirmation');
     await saving;
     assert.deepEqual(pending, ['retrieval', null]);
-    assert.equal(messages.at(-1), fails ? 'Retrieval status could not be saved.' : 'Retrieval status updated.');
+    assert.deepEqual(notifications, [fails
+      ? { status: 'error', message: 'Retrieval status could not be saved.' }
+      : { status: 'success', message: 'Retrieval status updated.' }]);
     const refreshed = await store.getAppStateForUser(admin.id);
     assert.equal(currentReport(refreshed).retrievalStatus, fails ? 'not_sought' : 'sought', 'the saved status survives reloading');
     assert.equal(refreshed.decisions.filter(item => item.stage === 'full_text').length, 0);

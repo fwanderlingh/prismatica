@@ -77,7 +77,6 @@ type ConsensusSectionProps = {
   activeCounts: PrismaCounts;
   selectedProject: ReviewProject;
   currentUser: AppUser;
-  consensusMessage: string;
   activeExtractionTemplate?: ExtractionTemplate;
   projectExtractionReports: Report[];
   extractionResponses: ExtractionResponse[];
@@ -100,7 +99,6 @@ export function ConsensusSection({
   activeCounts,
   selectedProject,
   currentUser,
-  consensusMessage,
   activeExtractionTemplate,
   projectExtractionReports,
   extractionResponses,
@@ -123,7 +121,6 @@ export function ConsensusSection({
     selectedProject.memberIds.includes(currentUser.id) ||
     selectedProject.ownerIds.includes(currentUser.id) ||
     selectedProject.ownerId === currentUser.id;
-  const consensusMessageIsSuccess = /finalized|saved|resolved/i.test(consensusMessage);
 
   if (activeCounts.studiesIncluded === 0 || projectExtractionReports.length === 0) {
     return (
@@ -299,13 +296,6 @@ export function ConsensusSection({
           </select>
         </div>
       </section>
-
-      {consensusMessage ? (
-        <div className={consensusMessageIsSuccess ? "validationItem ok" : "validationItem blocked"}>
-          {consensusMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-          <span>{consensusMessage}</span>
-        </div>
-      ) : null}
 
       <ConsensusReportOverview
         key={`${selectedProject.id}:${activeExtractionTemplate.id}`}

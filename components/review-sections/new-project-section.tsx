@@ -1,6 +1,6 @@
 import { ViewLink } from "@/components/navigation-link";
 import { useId } from "react";
-import { AlertTriangle, ArrowLeft, FileText, Lock, Mail, Plus, UserPlus, Users, X } from "lucide-react";
+import { ArrowLeft, FileText, Lock, Mail, Plus, UserPlus, Users, X } from "lucide-react";
 import type { AppUser, WorkspaceUser } from "@/lib/prismaData";
 import { SectionTitle } from "@/components/prisma-review-ui";
 import type { NewProjectForm } from "@/components/use-new-project-state";
@@ -36,7 +36,6 @@ type NewProjectSectionProps = {
   onFullTextVotesChange: (value: number) => void;
   onExtractionVotesChange: (value: number) => void;
   onMaybePolicyChange: (value: NewProjectForm["maybePolicy"]) => void;
-  teamMessage: string;
   memberSearch: string;
   onMemberSearchChange: (value: string) => void;
   memberSearchResults: WorkspaceUser[];
@@ -73,7 +72,6 @@ export function NewProjectSection({
   onFullTextVotesChange,
   onExtractionVotesChange,
   onMaybePolicyChange,
-  teamMessage,
   memberSearch,
   onMemberSearchChange,
   memberSearchResults,
@@ -296,12 +294,6 @@ export function NewProjectSection({
               </div>
             ) : null}
 
-            {teamMessage ? (
-              <div className="validationItem warning">
-                <AlertTriangle size={17} />
-                <span>{teamMessage}</span>
-              </div>
-            ) : null}
           </div>
         </section>
 

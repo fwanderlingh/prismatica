@@ -1,12 +1,15 @@
 import { setSessionCookie } from "@/lib/serverAuth";
 import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
 import { syncUserByIdToPostgres } from "@/lib/postgresUsersSync";
-import { updateCurrentUserForUser } from "@/lib/serverStore";
+import { ApiError, updateCurrentUserForUser } from "@/lib/serverStore";
 
 export async function PATCH(request: Request) {
   try {
     const userId = await requireSessionUserId();
     const body = await readJsonBody(request);
+    if (Object.prototype.hasOwnProperty.call(body, "notificationDurationSeconds")) {
+      throw new ApiError("Only administrators can change notification duration in System Settings.");
+    }
     const name = typeof body.name === "string" ? body.name : undefined;
     const organization = typeof body.organization === "string" ? body.organization : undefined;
     const title = typeof body.title === "string" ? body.title : undefined;

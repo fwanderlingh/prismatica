@@ -218,7 +218,7 @@ try {
     studyIndex: 0, setStudyIndex: noop, titleAbstractEvaluations: new Map(), formatDecision: String,
     decisionTone: () => "info", currentStudy: ordinary[0], stageEvaluation: { state: "awaiting_votes", label: "Awaiting votes" },
     paperComments: React.createElement("div", { "data-testid": "paper-comments" }, "Shared paper comment"),
-    screeningMessage: "", canRecordScreeningDecision: true,
+    canRecordScreeningDecision: true,
     checkoutError: "", currentUserDecision: undefined, currentStageDecisions: [], pendingScreeningDecision: null,
     isUndoingScreeningDecision: false, reviewedCount: 0, onOpenReviewed: noop, conflicts: [], onResolveConflict: noop,
     formatConflictResolutionHint: String, selectedProjectAbstractRequiredVotes: 2, addScreeningDecision: noop,

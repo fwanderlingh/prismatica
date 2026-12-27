@@ -1,23 +1,26 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { AlertTriangle, Check, Clock, Power, RefreshCw, Wrench } from "lucide-react";
+import { AlertTriangle, Clock, Power, RefreshCw, Wrench } from "lucide-react";
+import { useNotifications } from "@/components/notifications";
 import { SectionTitle, StatusRow } from "@/components/prisma-review-ui";
 import { MaintenanceNotice } from "@/components/maintenance-notice";
 import { MaintenanceDateTimeInput } from "@/components/maintenance-date-time-input";
 import { formatMaintenanceEnd, maintenanceDateInput, parseMaintenanceDateInput, type MaintenanceSettings } from "@/lib/maintenance";
 
 export function MaintenanceSection() {
+  const { notify } = useNotifications();
   const [settings, setSettings] = useState<MaintenanceSettings | null>(null);
   const [endsAt, setEndsAt] = useState(() => maintenanceDateInput(new Date(Date.now() + 60 * 60_000).toISOString()));
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<"save" | "stop" | null>(null);
   const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
+  const [dateError, setDateError] = useState("");
   const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setError("");
+    setDateError("");
     void (async () => {
       try {
         const response = await fetch("/api/admin/maintenance", { cache: "no-store", signal: controller.signal });
@@ -38,14 +41,14 @@ export function MaintenanceSection() {
 
   async function update(enabled: boolean) {
     setError("");
-    setMessage("");
+    setDateError("");
     const date = parseMaintenanceDateInput(endsAt);
     if (enabled && !date) {
-      setError("Enter a valid date and time in dd/mm/yyyy HH:mm format (24-hour time).");
+      setDateError("Enter a valid date and time in dd/mm/yyyy HH:mm format (24-hour time).");
       return;
     }
     if (enabled && date && date.getTime() <= Date.now()) {
-      setError("Choose an expected end date and time in the future.");
+      setDateError("Choose an expected end date and time in the future.");
       return;
     }
     setPending(enabled ? "save" : "stop");
@@ -58,9 +61,9 @@ export function MaintenanceSection() {
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Maintenance settings could not be saved.");
       setSettings(result as MaintenanceSettings);
-      setMessage(enabled ? "Maintenance is active. Visitors will see the maintenance page and expected end date." : "Maintenance stopped. The site is available to users again.");
+      notify({ status: "success", message: enabled ? "Maintenance is active. Visitors will see the expected return time." : "Maintenance stopped. The site is available again." }, "maintenance");
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Maintenance settings could not be saved.");
+      notify({ status: "error", message: error instanceof Error ? error.message : "Maintenance settings could not be saved." }, "maintenance");
     } finally {
       setPending(null);
     }
@@ -84,7 +87,6 @@ export function MaintenanceSection() {
         </button>
       </section>
       {error ? <div className="validationItem blocked" role="alert"><AlertTriangle size={17} /><span>{error}</span></div> : null}
-      {message ? <div className="validationItem ok" role="status"><Check size={17} /><span>{message}</span></div> : null}
       <div className="settingsGrid">
         <section className="panel maintenanceSettings" aria-busy={loading || Boolean(pending)}>
           <SectionTitle icon={Wrench} title="Maintenance controls" action={loading ? "Loading…" : settings?.enabled ? "Active" : settings ? "Off" : "Unavailable"} />
@@ -96,8 +98,9 @@ export function MaintenanceSection() {
           <form className="inviteForm" onSubmit={submit}>
             <div className="maintenanceDateField">
               <label htmlFor="maintenance-ends-at"><span>Expected end date and time</span></label>
-              <MaintenanceDateTimeInput value={endsAt} disabled={disabled} onChange={value => { setEndsAt(value); setMessage(""); }} />
+              <MaintenanceDateTimeInput value={endsAt} disabled={disabled} onChange={value => { setEndsAt(value); setDateError(""); }} />
               <small id="maintenance-timezone">Format: dd/mm/yyyy HH:mm (24-hour time). Your timezone: {timeZone}. Visitors see this time in their own timezone.</small>
+              {dateError ? <div className="validationItem blocked" role="alert"><AlertTriangle size={17} /><span>{dateError}</span></div> : null}
             </div>
             <div className="buttonRow">
               <button type="submit" className="primaryButton" disabled={disabled}>

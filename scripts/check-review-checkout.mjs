@@ -362,7 +362,7 @@ try {
     maybePolicy: "include", requireSequentialPhases: true
   };
   function settingsHarness(form = settings, failure) {
-    const requests = [], applied = [], messages = [], saving = [];
+    const requests = [], applied = [], notifications = [], saving = [], errors = [];
     const pending = deferred();
     const scope = {
       projectSettingsForm: form, selectedProject: { id: "project-one" },
@@ -370,14 +370,15 @@ try {
         requests.push({ url, ...init, body: init?.body ? JSON.parse(init.body) : undefined });
         return failure ? Promise.reject(failure) : pending.promise;
       },
-      applyAppState: payload => applied.push(payload), setProjectSettingsMessage: message => messages.push(message),
+      applyAppState: payload => applied.push(payload), notify: feedback => notifications.push(feedback),
+      setProjectSettingsError: message => errors.push(message),
       setIsSavingProjectSettings: value => saving.push(value)
     };
     const save = new Function(...Object.keys(scope), `${saveHandler}\nreturn updateProjectSettings;`)(...Object.values(scope));
     let prevented = false;
     const result = save({ preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
-    return { requests, applied, messages, saving, result, pending };
+    return { requests, applied, notifications, errors, saving, result, pending };
   }
 
   await check("project settings use the complete PATCH payload without another state request", async () => {
@@ -395,7 +396,8 @@ try {
     assert.equal(review.requests.length, 1, "saving settings sends one PATCH and no GET");
     assert.deepEqual(review.applied, [payload], "the complete mutation response is applied once");
     assert.equal(review.applied[0], payload);
-    assert.deepEqual(review.messages, ["Project settings saved."]);
+    assert.deepEqual(review.notifications, [{ status: "success", message: "Project settings saved." }]);
+    assert.equal(review.errors.at(-1), "");
     assert.deepEqual(review.saving, [true, false]);
   });
 
@@ -404,7 +406,8 @@ try {
     await review.result;
     assert.equal(review.requests.length, 1);
     assert.deepEqual(review.applied, []);
-    assert.deepEqual(review.messages, ["Save rejected"]);
+    assert.deepEqual(review.notifications, [{ status: "error", message: "Save rejected" }]);
+    assert.equal(review.errors.at(-1), "Save rejected", "the failed save remains visible after the notification expires");
     assert.deepEqual(review.saving, [true, false]);
   });
 
@@ -415,7 +418,9 @@ try {
       assert.deepEqual(review.requests, []);
       assert.deepEqual(review.applied, []);
       assert.deepEqual(review.saving, []);
-      assert.deepEqual(review.messages, ["Enter a review title. If due date is provided, use dd-mm-yyyy format."]);
+      const message = "Enter a review title. If due date is provided, use dd-mm-yyyy format.";
+      assert.deepEqual(review.notifications, [{ status: "error", message }]);
+      assert.equal(review.errors.at(-1), message);
     }
   });
 

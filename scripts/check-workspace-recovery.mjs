@@ -22,6 +22,8 @@ function functionsFrom(module, name) {
     .map(node => contents.slice(node.start, node.end));
 }
 const code = babel.core().transformSync([
+  fs.readFileSync(new URL("../lib/notificationPreferences.ts", import.meta.url), "utf8").replace(/^export /gm, ""),
+  text(top.find(node => node.declarations?.some(item => item.id?.name === "defaultReviewSettings"))),
   ...functionsFrom("../lib/workflowSelectors.ts", "getDedupCandidateProjectId"),
   ...functionsFrom("../lib/projectWorkspace.ts"),
   ...top.filter(node => helpers.includes(node.id?.name)).map(text),
@@ -90,7 +92,8 @@ function harness(responses, pathname = "/projects/review/screen/title-abstract")
       scope.users = scope.workspace.users;
       scope.currentUserId = scope.workspace.currentUserId;
     },
-    setReviewSettings() {}, setReviewSettingsForm() {},
+    setReviewSettings(settings) { scope.reviewSettings = settings; },
+    setReviewSettingsForm(settings) { scope.reviewSettingsForm = settings; },
     setSelectedProjectId(update) { scope.selectedProjectId = update(scope.selectedProjectId); },
     setAuthSettings(settings) { applied.push(settings); },
     syncNewProjectUserContext(profile) {
@@ -145,6 +148,7 @@ for (const failure of [
   assert.ok(!findButton(test.render()), "hide the retry button while waiting");
   await settle();
   assert.equal(test.render(), null, "successful retry dismisses the loading panel");
+  assert.equal(test.scope.reviewSettings.notificationDurationSeconds, 5, "older responses get the site default");
   assert.deepEqual(test.requests, ["/api/app-state", "/api/app-state"]);
   assert.deepEqual(test.authChanges, [true]);
   assert.deepEqual(test.applied, [workspace.authSettings]);
@@ -263,8 +267,12 @@ const nextB = {
   users: [user, { id: "owner" }, { id: "peer" }],
   studies: [entity("edited-other", projectB.id)], events: [audit("new-other-event", "edited-other", 5)]
 };
-const { scope, applied } = harness([() => Response.json(both)], "/projects/other/screen/title-abstract");
+const { scope, applied } = harness([
+  () => Response.json({ ...both, reviewSettings: { notificationDurationSeconds: 0 } })
+], "/projects/other/screen/title-abstract");
 await settle();
+assert.equal(scope.reviewSettings.notificationDurationSeconds, 0, "manual dismissal applies to reviewers");
+assert.equal(scope.reviewSettingsForm.notificationDurationSeconds, 0);
 const before = scope.workspace;
 scope.selectedProjectId = projectB.id;
 scope.activeView = "screening";

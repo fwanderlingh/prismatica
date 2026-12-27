@@ -2,6 +2,7 @@
 
 import { Check, Pencil, X } from "lucide-react";
 import { createContext, useContext, useState, type FormEvent } from "react";
+import { useNotifications } from "@/components/notifications";
 import type { Study } from "@/lib/prismaData";
 
 export type SaveStudyDoi = (study: Study, doi: string) => Promise<void>;
@@ -9,6 +10,7 @@ export type SaveStudyDoi = (study: Study, doi: string) => Promise<void>;
 export const StudyDoiEditContext = createContext<SaveStudyDoi | null>(null);
 
 export function EditableDoiPill({ study, label }: { study: Study; label: string }) {
+  const { notify } = useNotifications();
   const saveStudyDoi = useContext(StudyDoiEditContext);
   const [isEditing, setIsEditing] = useState(false);
   const [value, setValue] = useState("");
@@ -29,6 +31,7 @@ export function EditableDoiPill({ study, label }: { study: Study; label: string 
     try {
       await saveStudyDoi(study, doi);
       setIsEditing(false);
+      notify({ status: "success", message: doi ? "DOI saved." : "DOI removed." }, "study-doi");
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "Could not save the DOI.");
     } finally {

@@ -9,6 +9,8 @@ import { useReviewCheckout, type ReviewCheckoutRequest, type ReviewCheckoutTarge
 import { useReviewQueueScroll, type SavedQueueDecision } from "@/components/use-review-queue-scroll";
 import { useExtractionDiscardConfirmation } from "@/components/use-extraction-discard-confirmation";
 import { hasUnsavedExtractionAnswers } from "@/lib/extractionDraft";
+import { createNotificationQueue, NotificationContext, NotificationStack } from "@/components/notifications";
+import { defaultNotificationDurationSeconds, normalizeNotificationDurationSeconds } from "@/lib/notificationPreferences";
 import type { FeedbackMessage } from "@/lib/feedback";
 
 import { startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
@@ -66,7 +68,7 @@ import { getExtractionConsensusQueue } from "@/lib/consensusQueue";
 import { getNavigationAttention, getProjectAttention } from "@/lib/projectAttention";
 import { readFileWithProgress, readImportProgress, type LoadProgress as LoadingProgress } from "@/lib/loadProgress";
 import { LoadProgress } from "./review-sections/load-progress";
-import type { ApiErrorPayload, AppAuthSettings, AppMutationPayload, AppStatePayload, AuthSessionPayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "@/lib/apiTypes";
+import type { ApiErrorPayload, AppAuthSettings, AppMutationPayload, AppReviewSettings, AppStatePayload, AuthSessionPayload, ProfileUpdatePayload, PublicAuthConfigPayload } from "@/lib/apiTypes";
 import { evaluateStage, type DecisionValue } from "@/lib/workflow";
 import { formatAuthorList } from "@/lib/reviewDisplay";
 import {
@@ -156,11 +158,12 @@ const defaultAuthSettings: AppAuthSettings = {
   transactionalEmailEnabled: false,
 };
 
-const defaultReviewSettings = {
+const defaultReviewSettings: AppReviewSettings = {
   screeningCheckoutWindowMinutes: 60,
   extractionCheckoutWindowMinutes: 120,
   pdfUploadMaxSizeMb: 25,
-  auditHistoryLimit: 100
+  auditHistoryLimit: 100,
+  notificationDurationSeconds: defaultNotificationDurationSeconds
 };
 
 const globalNavItems: NavItem[] = [
@@ -595,18 +598,14 @@ export function PrismaReviewApp() {
     currentUserId, users, projects, imports, studies, reports, extractionTemplates, extractionResponses,
     extractionConsensus, decisions, workflowConflicts: serverWorkflowConflicts, events, dedupCandidates
   } = workspace;
+  // Late requests from a previous login can only publish to its old queue.
+  const notificationQueue = useMemo(createNotificationQueue, [sessionGeneration, currentUserId]);
+  const { notify } = notificationQueue;
   const [authSettings, setAuthSettings] = useState<AppAuthSettings>(defaultAuthSettings);
   const [maintenanceEnabled, setMaintenanceEnabled] = useState(false);
-  const [authSettingsMessage, setAuthSettingsMessage] = useState("");
   const [authNotice, setAuthNotice] = useState("");
   const [reviewSettings, setReviewSettings] = useState(defaultReviewSettings);
-  const [reviewSettingsMessage, setReviewSettingsMessage] = useState("");
-  const [reviewSettingsForm, setReviewSettingsForm] = useState({
-    screeningCheckoutWindowMinutes: defaultReviewSettings.screeningCheckoutWindowMinutes,
-    extractionCheckoutWindowMinutes: defaultReviewSettings.extractionCheckoutWindowMinutes,
-    auditHistoryLimit: defaultReviewSettings.auditHistoryLimit,
-    pdfUploadMaxSizeMb: defaultReviewSettings.pdfUploadMaxSizeMb
-  });
+  const [reviewSettingsForm, setReviewSettingsForm] = useState(defaultReviewSettings);
   const [captchaChallenge, setCaptchaChallenge] = useState<PublicAuthConfigPayload["captcha"] | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState(() => requestedProjectId ?? reviewProjects[0].id);
   const [teamUserSearch, setTeamUserSearch] = useState("");
@@ -623,13 +622,10 @@ export function PrismaReviewApp() {
     email: "",
     title: "Reviewer"
   });
-  const [teamFeedback, setTeamFeedbackState] = useState<(FeedbackMessage & { projectId: string }) | null>(null);
   const [teamRolePendingUserId, setTeamRolePendingUserId] = useState<string | null>(null);
   const [teamRemovePendingUserId, setTeamRemovePendingUserId] = useState<string | null>(null);
   const [teamAddPendingUserId, setTeamAddPendingUserId] = useState<string | null>(null);
   const [isInvitingProjectUser, setIsInvitingProjectUser] = useState(false);
-  const [dashboardMessage, setDashboardMessage] = useState("");
-  const [newProjectTeamMessage, setNewProjectTeamMessage] = useState("");
   const [newProjectMemberSearch, setNewProjectMemberSearch] = useState("");
   const [newProjectInviteDraft, setNewProjectInviteDraft] = useState<NewProjectInviteDraft>({
     name: "",
@@ -639,7 +635,7 @@ export function PrismaReviewApp() {
   const [queuedNewProjectInvites, setQueuedNewProjectInvites] = useState<NewProjectInviteDraft[]>([]);
   const [isCreatingProject, setIsCreatingProject] = useState(false);
   const [projectSettingsForm, setProjectSettingsForm] = useState<ProjectSettingsFormState>(emptyProjectSettingsForm);
-  const [projectSettingsMessage, setProjectSettingsMessage] = useState("");
+  const [projectSettingsError, setProjectSettingsError] = useState("");
   const [isSavingProjectSettings, setIsSavingProjectSettings] = useState(false);
   const [isSavingImportDetails, setIsSavingImportDetails] = useState(false);
   const [isSavingStudyEdit, setIsSavingStudyEdit] = useState(false);
@@ -647,7 +643,6 @@ export function PrismaReviewApp() {
   const [pendingReviewedStudyId, setPendingReviewedStudyId] = useState("");
   const [pendingDeleteStudyId, setPendingDeleteStudyId] = useState("");
   const [pendingDeleteImportId, setPendingDeleteImportId] = useState("");
-  const [deleteProjectMessage, setDeleteProjectMessage] = useState("");
   const [isDeletingProject, setIsDeletingProject] = useState(false);
   const [pendingDedupAction, setPendingDedupAction] = useState<{
     candidateId: string;
@@ -655,7 +650,6 @@ export function PrismaReviewApp() {
     excludedStudyId?: string;
   } | null>(null);
   const [isRejectingAllDedupCandidates, setIsRejectingAllDedupCandidates] = useState(false);
-  const [dedupMessage, setDedupMessage] = useState("");
   const [selectedScreeningStudyId, setSelectedScreeningStudyId] = useState("");
   const [screeningQueueTailByReviewer, setScreeningQueueTailByReviewer] = useState<Record<string, string[]>>({});
   const [savedQueueDecision, setSavedQueueDecision] = useState<SavedQueueDecision | null>(null);
@@ -663,7 +657,6 @@ export function PrismaReviewApp() {
   const [pendingScreeningDecision, setPendingScreeningDecision] = useState<Exclude<DecisionValue, "not_retrieved"> | null>(null);
   const [isUndoingScreeningDecision, setIsUndoingScreeningDecision] = useState(false);
   const [pendingReopenItem, setPendingReopenItem] = useState<PendingReopenItem>(null);
-  const [screeningMessage, setScreeningMessage] = useState("");
   const [activeReportId, setActiveReportId] = useState("");
   const [auditPage, setAuditPage] = useState(1);
   const [activeExtractionReportId, setActiveExtractionReportId] = useState("");
@@ -675,23 +668,16 @@ export function PrismaReviewApp() {
     key: string;
     values: Record<string, ExtractionResponseValue>;
   }>({ key: "", values: {} });
-  const [extractionMessage, setExtractionMessage] = useState("");
   const [isCreatingExtractionTemplate, setIsCreatingExtractionTemplate] = useState(false);
   const [isSubmittingExtractionResponse, setIsSubmittingExtractionResponse] = useState(false);
   const [consensusFormValues, setConsensusFormValues] = useState<Record<string, ExtractionResponseValue>>({});
-  const [consensusMessage, setConsensusMessage] = useState("");
   const [isFinalizingExtractionConsensus, setIsFinalizingExtractionConsensus] = useState(false);
-  const [exportMessage, setExportMessage] = useState("");
   const [isExportingConsensusCsv, setIsExportingConsensusCsv] = useState(false);
   const [pendingReasonCorrectionReportId, setPendingReasonCorrectionReportId] = useState("");
-  const [reasonCorrectionMessage, setReasonCorrectionMessage] = useState("");
-  const [reasonCorrectionMessageProjectId, setReasonCorrectionMessageProjectId] = useState("");
   const [fullTextReason, setFullTextReason] = useState("");
   const [screeningCheckoutIssue, setScreeningCheckoutIssue] = useState<{ key: string; error: string } | null>(null);
   const [fullTextCheckoutIssue, setFullTextCheckoutIssue] = useState<{ key: string; error: string } | null>(null);
-  const [fullTextMessage, setFullTextMessage] = useState("");
   const [pendingFullTextAction, setPendingFullTextAction] = useState<"upload" | "retrieval" | "include" | "exclude" | null>(null);
-  const [importMessage, setImportMessage] = useState("");
   const [isImportingCitation, setIsImportingCitation] = useState(false);
   const [importProgress, setImportProgress] = useState<LoadingProgress | null>(null);
   const [workspaceProgress, setWorkspaceProgress] = useState<LoadingProgress>({ label: "Loading your workspace", detail: "Waiting for your reviews and permissions from the server." });
@@ -699,15 +685,10 @@ export function PrismaReviewApp() {
   const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
   const [selectedImportId, setSelectedImportId] = useState("");
   const [isImportEditorOpen, setIsImportEditorOpen] = useState(false);
-  const [importDetailFeedback, setImportDetailFeedbackState] = useState<(FeedbackMessage & { projectId: string; importId: string }) | null>(null);
   const [importDetailForm, setImportDetailForm] = useState<ImportDetailForm>(emptyImportDetailForm);
   const [studyEditId, setStudyEditId] = useState("");
   const [studyEditForm, setStudyEditForm] = useState<StudyEditForm>(emptyStudyEditForm);
-  const [accountMessage, setAccountMessage] = useState("");
-  const [accountMessageTarget, setAccountMessageTarget] = useState<ProfileSaveAction>("account");
   const [pendingAccountAction, setPendingAccountAction] = useState<ProfileSaveAction | null>(null);
-  const [adminDirectoryMessage, setAdminDirectoryMessage] = useState("");
-  const [adminCreateUserMessage, setAdminCreateUserMessage] = useState("");
   const [isCreatingAdminUser, setIsCreatingAdminUser] = useState(false);
   const [pendingAdminUserAction, setPendingAdminUserAction] = useState<{ userId: string; action: "reset" | "delete" | "role" } | null>(null);
   const [isUpdatingRegistrationSetting, setIsUpdatingRegistrationSetting] = useState(false);
@@ -1520,10 +1501,6 @@ export function PrismaReviewApp() {
     setSelectedScreeningStudyId(activeScreeningStudies[studyIndex]?.id ?? "");
   }, [activeScreeningStudies, studyIndex]);
 
-  useEffect(() => {
-    setScreeningMessage("");
-  }, [currentStudy.id]);
-
   let checkoutTarget: ReviewCheckoutTarget | null = null;
   if (isAuthenticated && isAuthResolved) {
     if (activeView === "screening" && isCurrentStudyInActiveScreeningQueue) {
@@ -1552,7 +1529,6 @@ export function PrismaReviewApp() {
     onAcquired: (payload) => {
       if (applyAppState(payload) === false) return;
       if (checkoutTarget?.stage === "title_abstract") {
-        setScreeningMessage(payload.message ?? "");
         setScreeningCheckoutIssue({ key: checkoutIssueKey, error: payload.message ?? "" });
       } else if (checkoutTarget?.stage === "full_text") {
         setFullTextCheckoutIssue({ key: checkoutIssueKey, error: payload.message ?? "" });
@@ -1560,7 +1536,6 @@ export function PrismaReviewApp() {
     },
     onError: (error) => {
       if (checkoutTarget?.stage === "title_abstract") {
-        setScreeningMessage(getErrorMessage(error));
         setScreeningCheckoutIssue({ key: checkoutIssueKey, error: getErrorMessage(error) });
       } else if (checkoutTarget?.stage === "full_text") {
         setFullTextCheckoutIssue({ key: checkoutIssueKey, error: getErrorMessage(error) });
@@ -1633,24 +1608,6 @@ export function PrismaReviewApp() {
   }, [currentUser.id, currentUser.websitePalette, currentUser.websiteTheme, currentUser.websiteWidth]);
 
   useLayoutEffect(() => {
-    setAccountMessage("");
-  }, [currentUser.id]);
-
-  useEffect(() => {
-    setReviewSettingsForm({
-      screeningCheckoutWindowMinutes: reviewSettings.screeningCheckoutWindowMinutes,
-      extractionCheckoutWindowMinutes: reviewSettings.extractionCheckoutWindowMinutes,
-      auditHistoryLimit: reviewSettings.auditHistoryLimit,
-      pdfUploadMaxSizeMb: reviewSettings.pdfUploadMaxSizeMb
-    });
-  }, [
-    reviewSettings.extractionCheckoutWindowMinutes,
-    reviewSettings.pdfUploadMaxSizeMb,
-    reviewSettings.auditHistoryLimit,
-    reviewSettings.screeningCheckoutWindowMinutes
-  ]);
-
-  useLayoutEffect(() => {
     if (!isAuthResolved) return;
 
     const palette = !isAuthenticated ? "teal" : activeView === "profile"
@@ -1712,8 +1669,7 @@ export function PrismaReviewApp() {
       requireSequentialPhases: selectedProject.requireSequentialPhases
     });
     if (hasProjectChanged) {
-      setProjectSettingsMessage("");
-      setTeamFeedback(null);
+      setProjectSettingsError("");
       previousSettingsProjectIdRef.current = selectedProject.id;
     }
   }, [
@@ -1738,9 +1694,6 @@ export function PrismaReviewApp() {
     setIsEditingExtractionTemplate(false);
     setExtractionFormValues({});
     setConsensusFormValues({});
-    setExtractionMessage("");
-    setConsensusMessage("");
-    setExportMessage("");
     setAuditPage(1);
   }, [selectedProject.id]);
 
@@ -1799,22 +1752,16 @@ export function PrismaReviewApp() {
     const values = activeExtractionResponse?.values ?? {};
     setExtractionFormValues(values);
     setExtractionFormBaseline({ key: extractionDraftKey, values });
-    setExtractionMessage("");
   }, [activeView, extractionDraftKey, activeExtractionResponse?.id, hasUnsavedExtractionChanges]);
 
   useEffect(() => {
     setConsensusFormValues(activeExtractionConsensus?.resolvedValues ?? {});
-    setConsensusMessage("");
   }, [activeExtractionConsensus?.id, activeExtractionReport?.id, activeExtractionTemplate?.id]);
 
   useEffect(() => {
     if (activeView !== "consensus" || projectExtractionReports.some((report) => report.id === activeConsensusReportId)) return;
     setActiveConsensusReportId(pendingConsensusItems[0]?.report.id ?? projectExtractionReports[0]?.id ?? "");
   }, [activeView, activeConsensusReportId, pendingConsensusItems, projectExtractionReports]);
-
-  useEffect(() => {
-    setReasonCorrectionMessage("");
-  }, [selectedProject.id]);
 
   useEffect(() => {
     const decision = decisions.find(
@@ -1846,25 +1793,6 @@ export function PrismaReviewApp() {
       filename: batch.filename
     });
   }, [imports, isImportEditorOpen, selectedImportId, selectedProject.id]);
-
-  useEffect(() => {
-    if (!fullTextMessage || pendingFullTextAction !== null) {
-      return;
-    }
-
-    const isErrorMessage = /error|failed|invalid|cannot|unable|missing|required|not found|forbidden|unauthorized|denied/i.test(fullTextMessage);
-    if (isErrorMessage) {
-      return;
-    }
-
-    const timeoutId = window.setTimeout(() => {
-      setFullTextMessage("");
-    }, 2200);
-
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [fullTextMessage, pendingFullTextAction]);
 
   if (!routeState.isKnownRoute) {
     return null;
@@ -1916,14 +1844,13 @@ export function PrismaReviewApp() {
     }
     setAuthSettings(payload.authSettings ?? defaultAuthSettings);
 
-    const nextReviewSettings = payload.reviewSettings ?? defaultReviewSettings;
+    const nextReviewSettings = {
+      ...defaultReviewSettings,
+      ...payload.reviewSettings,
+      notificationDurationSeconds: normalizeNotificationDurationSeconds(payload.reviewSettings?.notificationDurationSeconds)
+    };
     setReviewSettings(nextReviewSettings);
-    setReviewSettingsForm({
-      screeningCheckoutWindowMinutes: nextReviewSettings.screeningCheckoutWindowMinutes,
-      extractionCheckoutWindowMinutes: nextReviewSettings.extractionCheckoutWindowMinutes,
-      auditHistoryLimit: nextReviewSettings.auditHistoryLimit,
-      pdfUploadMaxSizeMb: nextReviewSettings.pdfUploadMaxSizeMb
-    });
+    setReviewSettingsForm(nextReviewSettings);
     setWorkspace(workspaceData(payload));
     syncNewProjectUserContext(payload.currentUser);
     setSelectedProjectId((previousProjectId) => {
@@ -2085,14 +2012,10 @@ export function PrismaReviewApp() {
     setIsMobileNavOpen(false);
     setSelectedScreeningStudyId("");
     setActiveReportId("");
-    setFullTextMessage("");
-    setScreeningMessage("");
   }
 
   function openConflict(conflict: WorkflowConflict) {
     setIsMobileNavOpen(false);
-    setFullTextMessage("");
-    setScreeningMessage("");
     if (conflict.stage === "full_text" && conflict.reportId) {
       setActiveReportId(conflict.reportId);
       navigateToProjectView("fullText");
@@ -2106,19 +2029,19 @@ export function PrismaReviewApp() {
   }
 
   function updateProjectSettingsForm<Key extends keyof ProjectSettingsFormState>(key: Key, value: ProjectSettingsFormState[Key]) {
-    setProjectSettingsMessage("");
+    setProjectSettingsError("");
     setProjectSettingsForm((previous) => ({
       ...previous,
       [key]: value
     }));
   }
 
-  function setTeamFeedback(feedback: FeedbackMessage | null) {
-    setTeamFeedbackState(feedback ? { ...feedback, projectId: selectedProject.id } : null);
+  function setTeamFeedback(feedback: FeedbackMessage) {
+    notify(feedback, `team:${selectedProject.id}`);
   }
 
-  function setImportDetailFeedback(feedback: FeedbackMessage | null, importId = selectedImportId) {
-    setImportDetailFeedbackState(feedback ? { ...feedback, projectId: selectedProject.id, importId } : null);
+  function setImportDetailFeedback(feedback: FeedbackMessage, importId = selectedImportId) {
+    notify(feedback, `import:${selectedProject.id}:${importId}`);
   }
 
   async function updateProjectMembers(projectId: string, memberIds: string[], ownerIds: string[], eventLabel: string) {
@@ -2248,9 +2171,9 @@ export function PrismaReviewApp() {
         method: "DELETE"
       });
       applyAppState(payload);
-      setDashboardMessage(payload.message ?? `Deleted review ${project.title}.`);
+      notify({ status: "success", message: payload.message ?? `Deleted review ${project.title}.` });
     } catch (error) {
-      setDashboardMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     }
   }
 
@@ -2259,7 +2182,6 @@ export function PrismaReviewApp() {
       return;
     }
 
-    setDeleteProjectMessage("");
     try {
       setIsDeletingProject(true);
       const payload = await apiRequest<AppMutationPayload>(`/api/projects/${selectedProject.id}`, {
@@ -2267,9 +2189,9 @@ export function PrismaReviewApp() {
       });
       applyAppState(payload);
       setActiveView("dashboard", { replace: true });
-      setDashboardMessage(payload.message ?? `Deleted review ${selectedProject.title}.`);
+      notify({ status: "success", message: payload.message ?? `Deleted review ${selectedProject.title}.` });
     } catch (error) {
-      setDeleteProjectMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsDeletingProject(false);
     }
@@ -2348,7 +2270,10 @@ export function PrismaReviewApp() {
         }
         if (sentInvites > 0 || failedInvites.length > 0) {
           const summary = `Invitations queued: ${sentInvites} sent${failedInvites.length > 0 ? `, ${failedInvites.length} failed.` : "."}`;
-          setDashboardMessage(failedInvites.length > 0 ? `${summary} ${failedInvites.join(" ")}` : summary);
+          notify({
+            status: failedInvites.length > 0 ? "warning" : "success",
+            message: failedInvites.length > 0 ? `${summary} ${failedInvites.join(" ")}` : summary
+          });
         }
       }
 
@@ -2356,9 +2281,8 @@ export function PrismaReviewApp() {
       setNewProjectMemberSearch("");
       setNewProjectInviteDraft({ name: "", email: "", title: "Reviewer" });
       setQueuedNewProjectInvites([]);
-      setNewProjectTeamMessage("");
     } catch (error) {
-      setNewProjectTeamMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsCreatingProject(false);
     }
@@ -2375,11 +2299,11 @@ export function PrismaReviewApp() {
   function addExistingMemberToNewProject(userId: string) {
     const user = users.find((candidate) => candidate.id === userId);
     if (!user) {
-      setNewProjectTeamMessage("That user was not found.");
+      notify({ status: "error", message: "That user was not found." });
       return;
     }
     if (newProjectForm.memberIds.includes(user.id)) {
-      setNewProjectTeamMessage(`${user.name} is already in this review.`);
+      notify({ status: "warning", message: `${user.name} is already in this review.` });
       return;
     }
     updateNewProjectForm("memberIds", [...newProjectForm.memberIds, user.id]);
@@ -2387,12 +2311,11 @@ export function PrismaReviewApp() {
       const email = normalizeEmail(user.email);
       setQueuedNewProjectInvites((previous) => previous.filter((invite) => normalizeEmail(invite.email) !== email));
     }
-    setNewProjectTeamMessage("");
   }
 
   function removeMemberFromNewProject(userId: string) {
     if (userId === currentUser.id) {
-      setNewProjectTeamMessage("Project creator remains on the review team.");
+      notify({ status: "warning", message: "Project creator remains on the review team." });
       return;
     }
     const nextMembers = newProjectForm.memberIds.filter((memberId) => memberId !== userId);
@@ -2405,7 +2328,7 @@ export function PrismaReviewApp() {
     const title = newProjectInviteDraft.title.trim() || "Reviewer";
 
     if (!name || !email) {
-      setNewProjectTeamMessage("Enter reviewer name and email to queue an invitation.");
+      notify({ status: "warning", message: "Enter reviewer name and email to queue an invitation." });
       return;
     }
 
@@ -2416,14 +2339,14 @@ export function PrismaReviewApp() {
     }
 
     if (queuedNewProjectInvites.some((invite) => normalizeEmail(invite.email) === email)) {
-      setNewProjectTeamMessage("That invitation is already queued.");
+      notify({ status: "warning", message: "That invitation is already queued." });
       return;
     }
 
     setQueuedNewProjectInvites((previous) => [...previous, { name, email, title }]);
     setNewProjectInviteDraft({ name: "", email: "", title: "Reviewer" });
     setNewProjectMemberSearch("");
-    setNewProjectTeamMessage(`${name} queued for invitation when the project is created.`);
+    notify({ status: "success", message: `${name} queued for invitation when the project is created.` });
   }
 
   function removeQueuedNewProjectInvite(email: string) {
@@ -2435,11 +2358,14 @@ export function PrismaReviewApp() {
     const title = projectSettingsForm.title.trim();
     const dueDate = projectSettingsForm.dueDate.trim();
     if (!title || (dueDate.length > 0 && !isEuDate(dueDate))) {
-      setProjectSettingsMessage("Enter a review title. If due date is provided, use dd-mm-yyyy format.");
+      const message = "Enter a review title. If due date is provided, use dd-mm-yyyy format.";
+      setProjectSettingsError(message);
+      notify({ status: "error", message });
       return;
     }
 
     try {
+      setProjectSettingsError("");
       setIsSavingProjectSettings(true);
       const { exclusionReasonsText, ...projectSettingsRequest } = projectSettingsForm;
       const payload = await apiRequest<AppMutationPayload>(`/api/projects/${selectedProject.id}`, {
@@ -2451,9 +2377,12 @@ export function PrismaReviewApp() {
       });
       applyAppState(payload);
 
-      setProjectSettingsMessage("Project settings saved.");
+      setProjectSettingsError("");
+      notify({ status: "success", message: "Project settings saved." });
     } catch (error) {
-      setProjectSettingsMessage(getErrorMessage(error));
+      const message = getErrorMessage(error);
+      setProjectSettingsError(message);
+      notify({ status: "error", message });
     } finally {
       setIsSavingProjectSettings(false);
     }
@@ -2512,7 +2441,6 @@ export function PrismaReviewApp() {
     }
 
     setExtractionTemplateForm(createExtractionTemplateFormFromTemplate(activeExtractionTemplate));
-    setExtractionMessage("");
     setIsEditingExtractionTemplate(true);
   }
 
@@ -2520,13 +2448,11 @@ export function PrismaReviewApp() {
     if (activeExtractionTemplate) {
       setExtractionTemplateForm(createExtractionTemplateFormFromTemplate(activeExtractionTemplate));
     }
-    setExtractionMessage("");
     setIsEditingExtractionTemplate(false);
   }
 
   async function saveExtractionTemplate(event: FormSubmitEvent) {
     event.preventDefault();
-    setExtractionMessage("");
     setIsCreatingExtractionTemplate(true);
     const isUpdatingSchema = Boolean(activeExtractionTemplate);
     try {
@@ -2547,9 +2473,9 @@ export function PrismaReviewApp() {
       });
       applyAppState(payload);
       setIsEditingExtractionTemplate(false);
-      setExtractionMessage(isUpdatingSchema ? "Extraction schema updated." : "Extraction schema created.");
+      notify({ status: "success", message: isUpdatingSchema ? "Extraction schema updated." : "Extraction schema created." });
     } catch (error) {
-      setExtractionMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsCreatingExtractionTemplate(false);
     }
@@ -2592,7 +2518,6 @@ export function PrismaReviewApp() {
       return;
     }
 
-    setExtractionMessage("");
     setIsSubmittingExtractionResponse(true);
     try {
       const payload = await apiRequest<AppMutationPayload>(`/api/projects/${selectedProject.id}/extractions`, {
@@ -2608,10 +2533,10 @@ export function PrismaReviewApp() {
         ? { key: extractionDraftKey, values: extractionFormValues }
         : previous);
       applyAppState(payload);
-      setExtractionMessage("Extraction submitted.");
+      notify({ status: "success", message: "Extraction submitted." });
       setSavedQueueDecision({ queueKey: reviewQueueKey, itemId: activeExtractionReport.id });
     } catch (error) {
-      setExtractionMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsSubmittingExtractionResponse(false);
     }
@@ -2623,7 +2548,6 @@ export function PrismaReviewApp() {
       return;
     }
 
-    setConsensusMessage("");
     setIsFinalizingExtractionConsensus(true);
     try {
       const payload = await apiRequest<AppMutationPayload>(`/api/projects/${selectedProject.id}/extractions/consensus`, {
@@ -2636,17 +2560,16 @@ export function PrismaReviewApp() {
         })
       });
       applyAppState(payload);
-      setConsensusMessage("Consensus finalized.");
+      notify({ status: "success", message: "Consensus finalized." });
       setSavedQueueDecision({ queueKey: reviewQueueKey, itemId: activeExtractionReport.id });
     } catch (error) {
-      setConsensusMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsFinalizingExtractionConsensus(false);
     }
   }
 
   async function downloadConsensusExtractionCsv() {
-    setExportMessage("");
     setIsExportingConsensusCsv(true);
 
     try {
@@ -2671,9 +2594,9 @@ export function PrismaReviewApp() {
       link.click();
       link.remove();
       window.URL.revokeObjectURL(objectUrl);
-      setExportMessage("Consensus extraction CSV downloaded.");
+      notify({ status: "success", message: "Consensus extraction CSV downloaded." });
     } catch (error) {
-      setExportMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsExportingConsensusCsv(false);
     }
@@ -2687,7 +2610,6 @@ export function PrismaReviewApp() {
     }
 
     setIsImportingCitation(true);
-    setImportMessage(`Reading ${file.name}...`);
     try {
       const content = await readFileWithProgress(file, setImportProgress);
       setImportProgress({ label: `Uploading ${file.name}`, detail: "Sending citations to the server. Parsing starts after the upload finishes." });
@@ -2712,9 +2634,8 @@ export function PrismaReviewApp() {
         status: importedBatch && (importedBatch.status === "needs_review" || importedBatch.parserWarnings > 0 || (importedBatch.pdfRetrievalFailures ?? 0) > 0) ? "warning" : "success",
         message: successMessage
       }, importedBatchId);
-      setImportMessage(successMessage);
     } catch (error) {
-      setImportMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsImportingCitation(false);
       setImportProgress(null);
@@ -2726,7 +2647,6 @@ export function PrismaReviewApp() {
     setStudyEditId("");
     setStudyEditForm(emptyStudyEditForm);
     setPendingReviewedStudyId("");
-    setImportDetailFeedback(null);
     setIsImportEditorOpen(true);
   }
 
@@ -2735,7 +2655,6 @@ export function PrismaReviewApp() {
     setStudyEditId("");
     setStudyEditForm(emptyStudyEditForm);
     setPendingReviewedStudyId("");
-    setImportDetailFeedback(null);
   }
 
   async function updateImportDetails(event: FormSubmitEvent) {
@@ -2811,7 +2730,6 @@ export function PrismaReviewApp() {
       keywords: study.keywords.join("; "),
       abstract: study.abstract
     });
-    setImportDetailFeedback(null);
   }
 
   async function updateImportStudy(event: FormSubmitEvent) {
@@ -2887,7 +2805,7 @@ export function PrismaReviewApp() {
       applyAppState(payload);
       setSelectedImportId("");
       closeImportEditor();
-      setImportMessage(payload.message ?? "Import batch deleted.");
+      setImportDetailFeedback({ status: "success", message: payload.message ?? "Import batch deleted." }, importId);
     } catch (error) {
       setImportDetailFeedback({ status: "error", message: getErrorMessage(error) }, importId);
     } finally {
@@ -2901,8 +2819,6 @@ export function PrismaReviewApp() {
       return;
     }
 
-    setAccountMessage("");
-    setAccountMessageTarget(action);
     setPendingAccountAction(action);
     try {
       const requestBody: Record<string, string> = {};
@@ -2934,9 +2850,9 @@ export function PrismaReviewApp() {
       if (action === "account") {
         setAccountForm((previous) => ({ ...previous, currentPassword: "", newPassword: "" }));
       }
-      setAccountMessage(action === "preferences" ? "Preferences saved." : "Account details saved.");
+      notify({ status: "success", message: action === "preferences" ? "Preferences saved." : "Account details saved." }, "profile");
     } catch (error) {
-      setAccountMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "profile");
     } finally {
       setPendingAccountAction(null);
     }
@@ -2950,9 +2866,8 @@ export function PrismaReviewApp() {
       });
       applyAppState(payload);
       showTemporaryPassword(payload, user, "reset");
-      setAdminDirectoryMessage(`Temporary password generated for ${user.name}.`);
     } catch (error) {
-      setAdminDirectoryMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setPendingAdminUserAction((previous) => (previous?.userId === user.id ? null : previous));
     }
@@ -2969,9 +2884,9 @@ export function PrismaReviewApp() {
         method: "DELETE"
       });
       applyAppState(payload);
-      setAdminDirectoryMessage(payload.message ?? `Deleted account ${user.name}.`);
+      notify({ status: "success", message: payload.message ?? `Deleted account ${user.name}.` });
     } catch (error) {
-      setAdminDirectoryMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setPendingAdminUserAction((previous) => (previous?.userId === user.id ? null : previous));
     }
@@ -2981,7 +2896,6 @@ export function PrismaReviewApp() {
     if (pendingAdminUserAction) return;
     const action = user.isAdmin ? "Revoke" : "Grant";
     if (!window.confirm(`${action} administrator access for "${user.name}" (${user.email})? ${user.isAdmin ? "They will lose access to administration and reviews they do not belong to." : "They will be able to manage all reviews, users, and system settings."} They will need to sign in again.`)) return;
-    setAdminDirectoryMessage("");
     setPendingAdminUserAction({ userId: user.id, action: "role" });
     try {
       const payload = await apiRequest<AppMutationPayload>(`/api/admin/users/${encodeURIComponent(user.id)}`, {
@@ -2989,9 +2903,9 @@ export function PrismaReviewApp() {
         body: JSON.stringify({ isAdmin: !user.isAdmin })
       });
       applyAppState(payload);
-      setAdminDirectoryMessage(payload.message ?? "Administrator access updated.");
+      notify({ status: "success", message: payload.message ?? "Administrator access updated." });
     } catch (error) {
-      setAdminDirectoryMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setPendingAdminUserAction(previous => previous?.userId === user.id ? null : previous);
     }
@@ -2999,7 +2913,6 @@ export function PrismaReviewApp() {
 
   async function adminCreateUser(event: FormSubmitEvent) {
     event.preventDefault();
-    setAdminCreateUserMessage("");
 
     try {
       setIsCreatingAdminUser(true);
@@ -3014,16 +2927,15 @@ export function PrismaReviewApp() {
         name: "",
         email: ""
       }));
-      setAdminCreateUserMessage("User account created.");
+      if (!payload.temporaryPassword) notify({ status: "success", message: "User account created." });
     } catch (error) {
-      setAdminCreateUserMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsCreatingAdminUser(false);
     }
   }
 
   async function updateAuthSetting(settings: Partial<AppAuthSettings>) {
-    setAuthSettingsMessage("");
     setIsUpdatingRegistrationSetting(true);
     try {
       const payload = await apiRequest<AppMutationPayload>("/api/admin/auth-settings", {
@@ -3031,9 +2943,9 @@ export function PrismaReviewApp() {
         body: JSON.stringify(settings)
       });
       applyAppState(payload);
-      setAuthSettingsMessage(payload.message ?? "Website authentication settings saved.");
+      notify({ status: "success", message: payload.message ?? "Website authentication settings saved." });
     } catch (error) {
-      setAuthSettingsMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsUpdatingRegistrationSetting(false);
     }
@@ -3041,7 +2953,6 @@ export function PrismaReviewApp() {
 
   async function updateReviewSettings(event: FormSubmitEvent) {
     event.preventDefault();
-    setReviewSettingsMessage("");
     setIsUpdatingReviewSettings(true);
     
     try {
@@ -3051,13 +2962,14 @@ export function PrismaReviewApp() {
           screeningCheckoutWindowMinutes: reviewSettingsForm.screeningCheckoutWindowMinutes,
           extractionCheckoutWindowMinutes: reviewSettingsForm.extractionCheckoutWindowMinutes,
           auditHistoryLimit: reviewSettingsForm.auditHistoryLimit,
-          pdfUploadMaxSizeMb: reviewSettingsForm.pdfUploadMaxSizeMb
+          pdfUploadMaxSizeMb: reviewSettingsForm.pdfUploadMaxSizeMb,
+          notificationDurationSeconds: reviewSettingsForm.notificationDurationSeconds
         })
       });
       applyAppState(payload);
-      setReviewSettingsMessage(payload.message ?? "Global review settings saved.");
+      notify({ status: "success", message: payload.message ?? "Global review settings saved." });
     } catch (error) {
-      setReviewSettingsMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setIsUpdatingReviewSettings(false);
     }
@@ -3069,7 +2981,6 @@ export function PrismaReviewApp() {
     }
 
     setPendingScreeningDecision(decisionValue);
-    setScreeningMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>("/api/decisions", {
         method: "POST",
@@ -3083,7 +2994,7 @@ export function PrismaReviewApp() {
       if (payload.decisionAction) {
         setDecisionActions((previous) => [...previous, payload.decisionAction as DecisionAction]);
       }
-      setScreeningMessage(payload.message ?? `Saved ${formatDecision(decisionValue)} decision.`);
+      notify({ status: "success", message: payload.message ?? `Saved ${formatDecision(decisionValue)} decision.` }, "screening");
       const nextProject = payload.projects.find((project) => project.id === selectedProject.id) ?? selectedProject;
       const nextDuplicateIds = getConfirmedDuplicateStudyIds(payload.dedupCandidates.filter((candidate) => getDedupCandidateProjectId(candidate) === selectedProject.id));
       const nextProjectStudies = (hasProjectSeedData ? screeningStudies : payload.studies.filter((study) => study.projectId === selectedProject.id))
@@ -3092,7 +3003,7 @@ export function PrismaReviewApp() {
       setSelectedScreeningStudyId(getNextReviewQueueItemId(nextActiveStudies, currentStudy.id) ?? "");
       setSavedQueueDecision({ queueKey: reviewQueueKey, itemId: currentStudy.id });
     } catch (error) {
-      setScreeningMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "screening");
     } finally {
       setPendingScreeningDecision(null);
     }
@@ -3105,7 +3016,6 @@ export function PrismaReviewApp() {
     }
 
     setIsUndoingScreeningDecision(true);
-    setScreeningMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>("/api/decisions/undo", {
         method: "POST",
@@ -3122,9 +3032,9 @@ export function PrismaReviewApp() {
       const nextActiveStudies = getActiveTitleAbstractStudies(nextProject, nextProjectStudies, payload.decisions, currentUser.id, screeningQueueTailStudyIds);
       const restoredStudyIndex = nextActiveStudies.findIndex((study) => study.id === lastAction.studyId);
       setSelectedScreeningStudyId(nextActiveStudies[restoredStudyIndex >= 0 ? restoredStudyIndex : 0]?.id ?? "");
-      setScreeningMessage("Latest screening decision undone.");
+      notify({ status: "success", message: "Latest screening decision undone." }, "screening");
     } catch (error) {
-      setScreeningMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "screening");
     } finally {
       setIsUndoingScreeningDecision(false);
     }
@@ -3136,7 +3046,6 @@ export function PrismaReviewApp() {
     }
 
     setPendingReopenItem({ phase: "screening", id: studyId });
-    setScreeningMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>(
         `/api/projects/${encodeURIComponent(selectedProject.id)}/studies/${encodeURIComponent(studyId)}/screening/reopen`,
@@ -3151,9 +3060,9 @@ export function PrismaReviewApp() {
       const nextActiveStudies = getActiveTitleAbstractStudies(nextProject, nextProjectStudies, payload.decisions, currentUser.id, screeningQueueTailStudyIds);
       const restoredStudyIndex = nextActiveStudies.findIndex((study) => study.id === studyId);
       setSelectedScreeningStudyId(nextActiveStudies[restoredStudyIndex >= 0 ? restoredStudyIndex : 0]?.id ?? "");
-      setScreeningMessage(payload.message ?? "Citation returned to the title/abstract queue.");
+      notify({ status: "warning", message: payload.message ?? "Citation returned to the title/abstract queue." }, "screening");
     } catch (error) {
-      setScreeningMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "screening");
     } finally {
       setPendingReopenItem(null);
     }
@@ -3162,17 +3071,15 @@ export function PrismaReviewApp() {
   async function correctExclusionReason(reportId: string, exclusionReasonId: string) {
     if (pendingReasonCorrectionReportId || !canCorrectExclusionReasons) return;
     setPendingReasonCorrectionReportId(reportId);
-    setReasonCorrectionMessageProjectId(selectedProject.id);
-    setReasonCorrectionMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>(
         `/api/projects/${encodeURIComponent(selectedProject.id)}/reports/${encodeURIComponent(reportId)}/exclusion-reason`,
         { method: "PATCH", body: JSON.stringify({ exclusionReasonId }) }
       );
       if (applyAppState(payload) === false) return;
-      setReasonCorrectionMessage(payload.message ?? "Exclusion reason corrected.");
+      notify({ status: "success", message: payload.message ?? "Exclusion reason corrected." });
     } catch (error) {
-      setReasonCorrectionMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setPendingReasonCorrectionReportId("");
     }
@@ -3184,7 +3091,6 @@ export function PrismaReviewApp() {
     }
 
     setPendingReopenItem({ phase: "fullText", id: reportId });
-    setFullTextMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>(
         `/api/projects/${encodeURIComponent(selectedProject.id)}/reports/${encodeURIComponent(reportId)}/full-text/reopen`,
@@ -3194,9 +3100,9 @@ export function PrismaReviewApp() {
       );
       if (applyAppState(payload) === false) return;
       setActiveReportId(reportId);
-      setFullTextMessage(payload.message ?? "Report returned to the full-text queue.");
+      notify({ status: "warning", message: payload.message ?? "Report returned to the full-text queue." }, "full-text");
     } catch (error) {
-      setFullTextMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "full-text");
     } finally {
       setPendingReopenItem(null);
     }
@@ -3208,7 +3114,6 @@ export function PrismaReviewApp() {
     }
 
     setPendingReopenItem({ phase: "extraction", id: reportId });
-    setExtractionMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>(
         `/api/projects/${encodeURIComponent(selectedProject.id)}/reports/${encodeURIComponent(reportId)}/extraction/reopen`,
@@ -3218,9 +3123,9 @@ export function PrismaReviewApp() {
       );
       if (applyAppState(payload) === false) return;
       setActiveExtractionReportId(reportId);
-      setExtractionMessage(payload.message ?? "Extraction returned to the queue.");
+      notify({ status: "warning", message: payload.message ?? "Extraction returned to the queue." });
     } catch (error) {
-      setExtractionMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) });
     } finally {
       setPendingReopenItem(null);
     }
@@ -3228,20 +3133,20 @@ export function PrismaReviewApp() {
 
   async function updateDedupCandidate(candidateId: string, status: DedupCandidate["status"], excludedStudyId?: string) {
     setPendingDedupAction({ candidateId, status, excludedStudyId });
-    setDedupMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>(`/api/dedup-candidates/${candidateId}`, {
         method: "PATCH",
         body: JSON.stringify({ status, excludedStudyId })
       });
       applyAppState(payload);
-      setDedupMessage(
-        status === "pending"
+      notify({
+        status: "success",
+        message: status === "pending"
           ? "Deduplication decision undone."
           : status === "rejected"
             ? "Both citations included."
             : "Selected citation excluded as a duplicate."
-      );
+      }, "dedup");
       if (status !== "pending") {
         setSavedQueueDecision({ queueKey: reviewQueueKey, itemId: candidateId });
       }
@@ -3253,7 +3158,7 @@ export function PrismaReviewApp() {
           applyAppState(refreshedPayload);
         } catch {}
       }
-      setDedupMessage(message);
+      notify({ status: "error", message }, "dedup");
     } finally {
       setPendingDedupAction(null);
     }
@@ -3294,9 +3199,9 @@ export function PrismaReviewApp() {
         }
       );
       applyAppState(payload);
-      setDedupMessage(`Updated citation entry: ${study.title}.`);
+      notify({ status: "success", message: `Updated citation entry: ${study.title}.` }, "dedup");
     } catch (error) {
-      setDedupMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "dedup");
       throw error;
     }
   }
@@ -3312,7 +3217,6 @@ export function PrismaReviewApp() {
 
     setIsRejectingAllDedupCandidates(true);
     setPendingDedupAction({ candidateId: "all", status: "rejected" });
-    setDedupMessage("");
     try {
       const payload = await apiRequest<AppMutationPayload>(
         `/api/projects/${selectedProject.id}/dedup-candidates/reject-pending`,
@@ -3321,9 +3225,9 @@ export function PrismaReviewApp() {
         }
       );
       applyAppState(payload);
-      setDedupMessage(payload.message ?? "Both citations were included for every pending pair.");
+      notify({ status: "success", message: payload.message ?? "Both citations were included for every pending pair." }, "dedup");
     } catch (error) {
-      setDedupMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "dedup");
     } finally {
       setPendingDedupAction(null);
       setIsRejectingAllDedupCandidates(false);
@@ -3357,7 +3261,7 @@ export function PrismaReviewApp() {
         body: JSON.stringify(input)
       });
       if (applyAppState(payload) === false) return;
-      setFullTextMessage(input.decisionValue ? "Full-text decision saved." : "Retrieval status updated.");
+      notify({ status: "success", message: input.decisionValue ? "Full-text decision saved." : "Retrieval status updated." }, "full-text");
       if (input.decisionValue || input.retrievalStatus === "not_retrieved") {
         const nextProject = payload.projects.find((project) => project.id === selectedProject.id) ?? selectedProject;
         const nextDuplicateIds = getConfirmedDuplicateStudyIds(payload.dedupCandidates.filter((candidate) => getDedupCandidateProjectId(candidate) === selectedProject.id));
@@ -3369,7 +3273,7 @@ export function PrismaReviewApp() {
         setSavedQueueDecision({ queueKey: reviewQueueKey, itemId: activeReport.id });
       }
     } catch (error) {
-      setFullTextMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "full-text");
     } finally {
       setPendingFullTextAction(null);
     }
@@ -3382,13 +3286,13 @@ export function PrismaReviewApp() {
       return;
     }
 
-    setFullTextMessage(`Uploading ${file.name}...`);
+    notify({ status: "pending", message: `Uploading ${file.name}...` }, "full-text");
     setPendingFullTextAction("upload");
     try {
       await uploadPdfForReport(activeReport.id, file);
-      setFullTextMessage(`${file.name} uploaded.`);
+      notify({ status: "success", message: `${file.name} uploaded.` }, "full-text");
     } catch (error) {
-      setFullTextMessage(getErrorMessage(error));
+      notify({ status: "error", message: getErrorMessage(error) }, "full-text");
     } finally {
       setPendingFullTextAction(null);
     }
@@ -3497,7 +3401,6 @@ export function PrismaReviewApp() {
         currentUser={currentUser}
         userProjects={userProjects}
         users={users}
-        dashboardMessage={dashboardMessage}
         getProjectPhaseProgress={(project) => {
           const projectCandidates = dedupCandidates.filter((candidate) => getDedupCandidateProjectId(candidate) === project.id);
           const projectDuplicateStudyIds = getConfirmedDuplicateStudyIds(projectCandidates);
@@ -3563,9 +3466,6 @@ export function PrismaReviewApp() {
         batch={batch}
         batchStudies={batchStudies}
         warningMessages={warningMessages}
-        importDetailFeedback={importDetailFeedback?.projectId === selectedProject.id && importDetailFeedback.importId === batch.id
-          ? importDetailFeedback
-          : null}
         importDetailForm={importDetailForm}
         studyEditId={studyEditId}
         studyEditForm={studyEditForm}
@@ -3613,7 +3513,6 @@ export function PrismaReviewApp() {
       <ImportsSection
         projectImportBatches={projectImportBatches}
         selectedReviewBatch={selectedReviewBatch}
-        importMessage={importMessage}
         isImportingCitation={isImportingCitation}
         importProgress={importProgress}
         bibtexInputRef={bibtexInputRef}
@@ -3634,7 +3533,6 @@ export function PrismaReviewApp() {
         recordsIdentified={recordsIdentified}
         projectDedupCandidates={projectDedupCandidates}
         pendingDedupAction={pendingDedupAction}
-        dedupMessage={dedupMessage}
         isRejectingAllDedupCandidates={isRejectingAllDedupCandidates}
         updateDedupCandidate={updateDedupCandidate}
         updateDedupStudy={updateDedupStudy}
@@ -3705,7 +3603,6 @@ export function PrismaReviewApp() {
         currentStudy={currentStudy}
         stageEvaluation={currentEvaluation}
         paperComments={renderPaperComments(currentStudy.id)}
-        screeningMessage={screeningMessage}
         canRecordScreeningDecision={Boolean(currentStudy.titleAbstractCheckedOutByCurrentUser || (currentUserDecision && !hasConflict))}
         checkoutError={screeningCheckoutIssue?.key === `${selectedProject.id}:${currentStudy.id}` ? screeningCheckoutIssue.error : ""}
         currentUserDecision={currentUserDecision}
@@ -3756,7 +3653,6 @@ export function PrismaReviewApp() {
         emptyTitle="No reviewed citations"
         emptyDescription="Items appear here after you record a title/abstract decision."
         items={reviewedScreeningItems}
-        message={screeningMessage}
         pendingItemId={pendingReopenItem?.phase === "screening" ? pendingReopenItem.id : ""}
         actionLabel="Return"
         queueView="screening"
@@ -3774,7 +3670,6 @@ export function PrismaReviewApp() {
         exclusionReasons={selectedProject.exclusionReasons}
         canCorrect={canCorrectExclusionReasons}
         pendingReportId={pendingReasonCorrectionReportId}
-        message={reasonCorrectionMessageProjectId === selectedProject.id ? reasonCorrectionMessage : ""}
         onCorrect={correctExclusionReason}
       />
     );
@@ -3794,10 +3689,8 @@ export function PrismaReviewApp() {
         decisions={decisions}
         selectedProject={selectedProject}
         currentUser={currentUser}
-        fullTextMessage={fullTextMessage}
         checkoutError={fullTextCheckoutIssue?.key === `${selectedProject.id}:${activeReport.id}` ? fullTextCheckoutIssue.error : ""}
         setActiveReportId={setActiveReportId}
-        setFullTextMessage={setFullTextMessage}
         pdfInputRef={pdfInputRef}
         pendingFullTextAction={pendingFullTextAction}
         uploadReportPdf={uploadReportPdf}
@@ -3852,7 +3745,6 @@ export function PrismaReviewApp() {
           { value: "maybe", label: "Maybe" },
           { value: "not_retrieved", label: "Not retrieved" }
         ]}
-        message={fullTextMessage}
         pendingItemId={pendingReopenItem?.phase === "fullText" ? pendingReopenItem.id : ""}
         actionLabel="Return"
         queueView="fullText"
@@ -3873,7 +3765,6 @@ export function PrismaReviewApp() {
         projectExtractionStudyIds={projectExtractionStudyIds}
         selectedProject={selectedProject}
         currentUser={currentUser}
-        extractionMessage={extractionMessage}
         activeExtractionTemplate={activeExtractionTemplate}
         saveExtractionTemplate={saveExtractionTemplate}
         isCreatingExtractionTemplate={isCreatingExtractionTemplate}
@@ -3929,7 +3820,6 @@ export function PrismaReviewApp() {
           { value: "pending", label: "Pending consensus" },
           { value: "finalized", label: "Finalized" }
         ]}
-        message={extractionMessage}
         pendingItemId={pendingReopenItem?.phase === "extraction" ? pendingReopenItem.id : ""}
         actionLabel="Return"
         queueView="extraction"
@@ -3945,7 +3835,6 @@ export function PrismaReviewApp() {
         activeCounts={activeCounts}
         selectedProject={selectedProject}
         currentUser={currentUser}
-        consensusMessage={consensusMessage}
         activeExtractionTemplate={activeExtractionTemplate}
         projectExtractionReports={projectExtractionReports}
         extractionResponses={extractionResponses}
@@ -3988,14 +3877,12 @@ export function PrismaReviewApp() {
         activeCounts={activeCounts}
         reportsExcludedTotal={reportsExcludedTotal}
         exportConsistency={exportConsistency}
-        exportMessage={exportMessage}
         isExportingConsensusCsv={isExportingConsensusCsv}
         canExportExtractionCsv={canExportExtractionCsv}
         exportUnavailableReasons={exportUnavailableReasons}
         exclusionReasons={selectedProject.exclusionReasons}
         canCorrectExclusionReasons={canCorrectExclusionReasons}
         pendingReasonCorrectionReportId={pendingReasonCorrectionReportId}
-        reasonCorrectionMessage={reasonCorrectionMessageProjectId === selectedProject.id ? reasonCorrectionMessage : ""}
         onCorrectExclusionReason={correctExclusionReason}
         pendingConsensusReports={pendingConsensusItems.map(({ report }) => ({
           id: report.id,
@@ -4048,7 +3935,7 @@ export function PrismaReviewApp() {
         currentUser={currentUser}
         users={users}
         projectSettingsForm={projectSettingsForm}
-        projectSettingsMessage={projectSettingsMessage}
+        projectSettingsError={projectSettingsError}
         updateProjectSettings={updateProjectSettings}
         onSettingsTitleChange={(value) => updateProjectSettingsForm("title", value)}
         onSettingsOrganizationChange={(value) => updateProjectSettingsForm("organization", value)}
@@ -4072,7 +3959,6 @@ export function PrismaReviewApp() {
         onInviteEmailChange={(value) => setInviteForm((previous) => ({ ...previous, email: value }))}
         onInviteTitleChange={(value) => setInviteForm((previous) => ({ ...previous, title: value }))}
         inviteUserToProject={inviteUserToProject}
-        teamFeedback={teamFeedback?.projectId === selectedProject.id ? teamFeedback : null}
         toggleProjectOwner={toggleProjectOwner}
         removeUserFromProject={removeUserFromProject}
         teamAddPendingUserId={teamAddPendingUserId}
@@ -4081,7 +3967,6 @@ export function PrismaReviewApp() {
         isInvitingProjectUser={isInvitingProjectUser}
         isSavingProjectSettings={isSavingProjectSettings}
         hasProjectSeedData={hasProjectSeedData}
-        deleteProjectMessage={deleteProjectMessage}
         isDeletingProject={isDeletingProject}
         onDeleteProject={deleteCurrentProjectFromSettings}
       />
@@ -4111,7 +3996,6 @@ export function PrismaReviewApp() {
         onFullTextVotesChange={(value) => updateNewProjectForm("fullTextRequiredVotes", value)}
         onExtractionVotesChange={(value) => updateNewProjectForm("extractionRequiredVotes", value)}
         onMaybePolicyChange={(value) => updateNewProjectForm("maybePolicy", value)}
-        teamMessage={newProjectTeamMessage}
         memberSearch={newProjectMemberSearch}
         onMemberSearchChange={updateNewProjectMemberSearch}
         memberSearchResults={newProjectMemberSearchResults}
@@ -4136,7 +4020,6 @@ export function PrismaReviewApp() {
   function renderAdminReviews() {
     return (
       <AdminReviewsSection
-        dashboardMessage={dashboardMessage}
         websiteVisitCount={websiteVisitCount}
         websiteVisitCountLoading={websiteVisitCountLoading}
         projects={projects}
@@ -4155,8 +4038,6 @@ export function PrismaReviewApp() {
       <RegisteredUsersSection
         users={accountProfiles}
         currentUser={currentUser}
-        adminDirectoryMessage={adminDirectoryMessage}
-        createUserMessage={adminCreateUserMessage}
         adminResetUserPassword={adminResetUserPassword}
         adminDeleteUser={adminDeleteUser}
         adminChangeUserRole={adminChangeUserRole}
@@ -4178,8 +4059,6 @@ export function PrismaReviewApp() {
         authSettings={authSettings}
         reviewSettings={reviewSettings}
         reviewSettingsForm={reviewSettingsForm}
-        authSettingsMessage={authSettingsMessage}
-        reviewSettingsMessage={reviewSettingsMessage}
         isUpdatingRegistrationSetting={isUpdatingRegistrationSetting}
         isUpdatingReviewSettings={isUpdatingReviewSettings}
         updateRegistrationSetting={(registrationEnabled) => void updateAuthSetting({ registrationEnabled })}
@@ -4198,6 +4077,9 @@ export function PrismaReviewApp() {
         }
         onAuditHistoryLimitChange={(value) =>
           setReviewSettingsForm((previous) => ({ ...previous, auditHistoryLimit: value }))
+        }
+        onNotificationDurationChange={(value) =>
+          setReviewSettingsForm((previous) => ({ ...previous, notificationDurationSeconds: value }))
         }
         onPdfUploadMaxSizeMbChange={(value) =>
           setReviewSettingsForm((previous) => ({
@@ -4231,8 +4113,6 @@ export function PrismaReviewApp() {
           }))
         }
         onAccountWidthChange={(value) => setAccountForm((previous) => ({ ...previous, websiteWidth: value }))}
-        accountMessage={accountMessage}
-        accountMessageTarget={accountMessageTarget}
         pendingAccountAction={pendingAccountAction}
       />
     );
@@ -4348,6 +4228,7 @@ export function PrismaReviewApp() {
 
   return (
     <StudyDoiEditContext.Provider value={saveStudyDoi}>
+    <NotificationContext.Provider value={notificationQueue}>
     <NavigationProvider projectId={selectedProject.id} homeView={homeView}>
       <AppShell
         pageKey={`${pathname ?? ""}${reviewedFullTextReportId !== null ? `?reportId=${encodeURIComponent(reviewedFullTextReportId)}` : ""}`}
@@ -4402,6 +4283,11 @@ export function PrismaReviewApp() {
       >
         {renderActiveView()}
       </AppShell>
+      <NotificationStack
+        queue={notificationQueue}
+        durationSeconds={reviewSettings.notificationDurationSeconds}
+        suspended={temporaryPasswordNotices.length > 0 || Boolean(pendingRoutePath)}
+      />
       {temporaryPasswordNotices[0] ? (
         <TemporaryPasswordDialog
           key={`${temporaryPasswordNotices[0].email}:${temporaryPasswordNotices[0].password}`}
@@ -4410,6 +4296,7 @@ export function PrismaReviewApp() {
         />
       ) : null}
     </NavigationProvider>
+    </NotificationContext.Provider>
     </StudyDoiEditContext.Provider>
   );
 }

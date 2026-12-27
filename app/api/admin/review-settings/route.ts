@@ -7,6 +7,9 @@ export async function PATCH(request: Request) {
     const session = await requireUserSession();
     const body = await readJsonBody(request);
     const settings = {
+      ...(Object.prototype.hasOwnProperty.call(body, "notificationDurationSeconds")
+        ? { notificationDurationSeconds: body.notificationDurationSeconds }
+        : {}),
       ...(Object.prototype.hasOwnProperty.call(body, "auditHistoryLimit")
         ? { auditHistoryLimit: Number(body.auditHistoryLimit) }
         : {}),

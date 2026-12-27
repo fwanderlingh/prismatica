@@ -40,7 +40,6 @@ type ExtractionSectionProps = {
   projectExtractionStudyIds: Set<string>;
   selectedProject: ReviewProject;
   currentUser: AppUser;
-  extractionMessage: string;
   activeExtractionTemplate?: ExtractionTemplate;
   saveExtractionTemplate: (event: FormSubmitEvent) => void;
   isCreatingExtractionTemplate: boolean;
@@ -80,7 +79,6 @@ export function ExtractionSection({
   projectExtractionStudyIds,
   selectedProject,
   currentUser,
-  extractionMessage,
   activeExtractionTemplate,
   saveExtractionTemplate,
   isCreatingExtractionTemplate,
@@ -116,9 +114,6 @@ export function ExtractionSection({
   const [dropTarget, setDropTarget] = useState<{ id: string; after: boolean } | null>(null);
   const uploadedPdfCount = projectReportQueue.filter((report) => report.fileName).length;
   const canManageProject = selectedProject.ownerIds.includes(currentUser.id) || selectedProject.ownerId === currentUser.id;
-  const extractionMessageIsSuccess = /created|updated|submitted|saved/i.test(extractionMessage);
-  const extractionMessageIsWarning = /returned to the queue/i.test(extractionMessage);
-  const extractionMessageClass = extractionMessageIsWarning ? "validationItem warning" : extractionMessageIsSuccess ? "validationItem ok" : "validationItem blocked";
 
   useEffect(() => {
     if (!activeExtractionReport?.extractionCheckedOutByCurrentUser || !activeExtractionReport.extractionCheckoutExpiresAt) {
@@ -367,13 +362,6 @@ export function ExtractionSection({
           </ViewLink>
         </section>
 
-        {extractionMessage ? (
-          <div className={extractionMessageClass}>
-            {extractionMessageIsSuccess && !extractionMessageIsWarning ? <Check size={17} /> : <AlertTriangle size={17} />}
-            <span>{extractionMessage}</span>
-          </div>
-        ) : null}
-
         {canManageProject ? renderTemplateBuilder("create") : (
           <section className="panel">
             <EmptyState
@@ -406,13 +394,6 @@ export function ExtractionSection({
             </ViewLink>
           </div>
         </section>
-
-        {extractionMessage ? (
-          <div className={extractionMessageClass}>
-            {extractionMessageIsSuccess && !extractionMessageIsWarning ? <Check size={17} /> : <AlertTriangle size={17} />}
-            <span>{extractionMessage}</span>
-          </div>
-        ) : null}
 
         {renderTemplateBuilder("edit")}
       </div>
@@ -530,13 +511,6 @@ export function ExtractionSection({
           summary={`${projectExtractionReports.length} active of ${totalExtractionReportCount} report${totalExtractionReportCount === 1 ? "" : "s"}`}
         />
       </section>
-
-      {extractionMessage ? (
-        <div className={extractionMessageClass}>
-          {extractionMessageIsSuccess && !extractionMessageIsWarning ? <Check size={17} /> : <AlertTriangle size={17} />}
-          <span>{extractionMessage}</span>
-        </div>
-      ) : null}
 
       <section className="extractionWorkspace">
         <aside className="panel extractionFormPanel">

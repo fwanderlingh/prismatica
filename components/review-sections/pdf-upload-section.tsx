@@ -1,4 +1,5 @@
 import { ViewLink } from "@/components/navigation-link";
+import { useNotifications } from "@/components/notifications";
 import { useMemo, useRef, useState, type ChangeEvent } from "react";
 import { AlertTriangle, ArrowLeft, FileText, Upload, X } from "lucide-react";
 import type { Report, Study } from "@/lib/prismaData";
@@ -26,6 +27,7 @@ type PdfUploadSectionProps = {
 const PAGE_SIZE = 25;
 
 export function PdfUploadSection({ projectId, projectTitle, reports, studies, maxSizeMb, uploadPdf, deletePdf, onBack }: PdfUploadSectionProps) {
+  const { notify } = useNotifications();
   const [queue, setQueue] = useState<QueuedPdf[]>([]);
   const [search, setSearch] = useState("");
   const [missingOnly, setMissingOnly] = useState(false);
@@ -33,7 +35,6 @@ export function PdfUploadSection({ projectId, projectTitle, reports, studies, ma
   const [isUploading, setIsUploading] = useState(false);
   const [message, setMessage] = useState("");
   const [deletingReportId, setDeletingReportId] = useState<string | null>(null);
-  const [deleteResult, setDeleteResult] = useState<{ success: boolean; message: string } | null>(null);
   const isBusy = isUploading || deletingReportId !== null;
   const batchInput = useRef<HTMLInputElement>(null);
   const singleInput = useRef<HTMLInputElement>(null);
@@ -70,7 +71,12 @@ export function PdfUploadSection({ projectId, projectTitle, reports, studies, ma
         additions.push({ id: nextId.current++, file, reportId, status: "ready" });
       }
     }
-    setMessage(errors.join(" "));
+    // The single-file picker lives in a paper row, often far below the batch controls.
+    if (reportId && errors.length) {
+      notify({ status: "error", message: errors[0] });
+      return;
+    }
+    if (!reportId) setMessage(errors.join(" "));
     setQueue((previous) => [
       ...previous.filter((item) => additions.length === 0 || !reportId || item.reportId !== reportId || item.status === "uploaded"),
       ...additions
@@ -82,6 +88,7 @@ export function PdfUploadSection({ projectId, projectTitle, reports, studies, ma
     uploadLock.current = true;
     setIsUploading(true);
     setMessage("");
+    let uploaded = 0;
     try {
       // Send files individually and sequentially so a batch never exceeds the
       // per-request limit or races the server's project-state writes.
@@ -89,11 +96,24 @@ export function PdfUploadSection({ projectId, projectTitle, reports, studies, ma
         setQueue((previous) => previous.map((entry) => entry.id === item.id ? { ...entry, status: "uploading", error: undefined } : entry));
         try {
           await uploadPdf(item.reportId, item.file);
+          uploaded++;
           setQueue((previous) => previous.map((entry) => entry.id === item.id ? { ...entry, status: "uploaded" } : entry));
         } catch (error) {
           const detail = error instanceof Error ? error.message : "Upload failed. Please try again.";
           setQueue((previous) => previous.map((entry) => entry.id === item.id ? { ...entry, status: "failed", error: detail } : entry));
+          if (pendingFiles.length === 1) {
+            notify({ status: "error", message: `${item.file.name}: ${detail}` }, "pdf-upload");
+            return;
+          }
         }
+      }
+      if (uploaded === pendingFiles.length) {
+        notify({ status: "success", message: uploaded === 1 ? `${pendingFiles[0].file.name} uploaded.` : `${uploaded} PDFs uploaded.` }, "pdf-upload");
+      } else {
+        notify({
+          status: uploaded ? "warning" : "error",
+          message: `${uploaded} of ${pendingFiles.length} PDFs uploaded. Check the file list for details.`
+        }, "pdf-upload");
       }
     } finally {
       uploadLock.current = false;
@@ -105,12 +125,11 @@ export function PdfUploadSection({ projectId, projectTitle, reports, studies, ma
     if (uploadLock.current || !window.confirm(`Delete "${report.fileName}" from "${report.title}"? This permanently removes the attached PDF.`)) return;
     uploadLock.current = true;
     setDeletingReportId(report.id);
-    setDeleteResult(null);
     try {
       const message = await deletePdf(report.id, report.checksum ?? "", report.storagePath ?? "");
-      setDeleteResult({ success: true, message: message || `Deleted ${report.fileName}.` });
+      notify({ status: "success", message: message || `Deleted ${report.fileName}.` });
     } catch (error) {
-      setDeleteResult({ success: false, message: error instanceof Error ? error.message : "Could not delete the PDF. Please try again." });
+      notify({ status: "error", message: error instanceof Error ? error.message : "Could not delete the PDF. Please try again." });
     } finally {
       uploadLock.current = false;
       setDeletingReportId(null);
@@ -181,7 +200,6 @@ export function PdfUploadSection({ projectId, projectTitle, reports, studies, ma
 
       <section className="panel">
         <SectionTitle icon={FileText} title="Full-text papers" action={`${filteredReports.length} papers`} />
-        {deleteResult ? <div className={deleteResult.success ? "validationItem ok pdfBatchNotice" : "validationItem blocked pdfBatchNotice"} role="status">{deleteResult.success ? <FileText size={17} /> : <AlertTriangle size={17} />}<span>{deleteResult.message}</span></div> : null}
         <div className="pdfUploadFilters">
           <label>Search papers<input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} placeholder="Title, citation, or PDF filename" /></label>
           <label className="pdfMissingFilter"><input type="checkbox" checked={missingOnly} onChange={(event) => { setMissingOnly(event.target.checked); setPage(1); }} /> Only papers missing PDFs</label>

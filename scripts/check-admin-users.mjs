@@ -197,7 +197,7 @@ try {
   const { RegisteredUsersSection } = require(path.join(out, 'components/review-sections/registered-users-section.js'));
   const users = [admin, ...Array.from({ length: 24 }, (_, i) => ({ ...reviewer, id: `person-${i}`, name: `Person ${i}`, email: `person${i}@example.test`, organization: 'Example University', title: 'Researcher' }))];
   const noop = () => {};
-  const props = { users, currentUser: admin, adminDirectoryMessage: '', createUserMessage: '', adminResetUserPassword: noop, adminDeleteUser: noop, adminChangeUserRole: noop,
+  const props = { users, currentUser: admin, adminResetUserPassword: noop, adminDeleteUser: noop, adminChangeUserRole: noop,
     createUserForm: { name: '', email: '', organization: '', title: '' }, onCreateUserFormNameChange: noop, onCreateUserFormEmailChange: noop, onCreateUserFormOrganizationChange: noop,
     onCreateUserFormTitleChange: noop, onCreateUser: noop, isCreatingUser: false, pendingUserAction: null };
   function nodes(node, result = []) { if (Array.isArray(node)) node.forEach(item => nodes(item, result)); else if (node?.props) { result.push(node); nodes(node.props.children, result); } return result; }

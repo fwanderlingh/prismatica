@@ -317,8 +317,7 @@ try {
     const effectsScope = {
       ...scope, ...selection, setActiveExtractionReportId: value => mutations.push(["report", value]),
       setExtractionFormValues: value => mutations.push(["values", value]),
-      setExtractionFormBaseline: value => mutations.push(["baseline", value]),
-      setExtractionMessage: value => mutations.push(["message", value])
+      setExtractionFormBaseline: value => mutations.push(["baseline", value])
     };
     runExtractionEffect(["activeExtractionReportId", "hasUnsavedExtractionChanges"], effectsScope);
     runExtractionEffect(["extractionDraftKey", "hasUnsavedExtractionChanges"], effectsScope);
@@ -368,9 +367,7 @@ try {
       setSelectedProjectId: value => mutations.push(["project", value]),
       setIsMobileNavOpen: value => mutations.push(["mobile navigation", value]),
       setSelectedScreeningStudyId: value => mutations.push(["study", value]),
-      setActiveReportId: value => mutations.push(["report", value]),
-      setFullTextMessage: value => mutations.push(["full text message", value]),
-      setScreeningMessage: value => mutations.push(["screening message", value])
+      setActiveReportId: value => mutations.push(["report", value])
     });
     review.choices.push(false, false);
     assert.equal(setActiveView("consensus"), false);
@@ -391,7 +388,6 @@ try {
       activeExtractionTemplate: { id: "template-one" }, confirmDiscardExtractionAnswers: review.confirm,
       setExtractionTemplateForm: value => mutations.push(["form", value]),
       createExtractionTemplateFormFromTemplate: value => value,
-      setExtractionMessage: value => mutations.push(["message", value]),
       setIsEditingExtractionTemplate: value => mutations.push(["editing", value]), pendingAuthAction: null,
       setPendingAuthAction: value => mutations.push(["auth action", value]),
       apiRequest: async () => mutations.push("logout request"),
@@ -413,11 +409,11 @@ try {
     let baseline = { key: draftKey, values: {} }, resolve, reject;
     const pending = new Promise((yes, no) => { resolve = yes; reject = no; });
     const review = harness({ dirty: hasUnsavedExtractionAnswers(fields, values, baseline.values) });
-    const requests = [], messages = [], saving = [], applied = [], decisions = [];
+    const requests = [], notifications = [], saving = [], applied = [], decisions = [];
     const { submitExtractionResponse } = handlers(["submitExtractionResponse"], {
       activeExtractionTemplate: { id: "template-one" }, activeExtractionReport: { id: "report-one", studyId: "study-one" },
       selectedProject: { id: "project-one" }, extractionFormValues: values, extractionDraftKey: draftKey,
-      reviewQueueKey: "extraction-queue", setExtractionMessage: value => messages.push(value),
+      reviewQueueKey: "extraction-queue", notify: feedback => notifications.push(feedback),
       setIsSubmittingExtractionResponse: value => saving.push(value),
       apiRequest(url, init) { requests.push({ url, ...init, body: JSON.parse(init.body) }); return pending; },
       setExtractionFormBaseline(update) {
@@ -430,7 +426,7 @@ try {
     let prevented = false;
     const result = submitExtractionResponse({ preventDefault() { prevented = true; } });
     assert.equal(prevented, true);
-    return { review, result, requests, messages, saving, applied, decisions, values, resolve, reject, baseline: () => baseline };
+    return { review, result, requests, notifications, saving, applied, decisions, values, resolve, reject, baseline: () => baseline };
   }
 
   await check("successful submission removes the dirty guard after answers are saved", async () => {
@@ -446,7 +442,7 @@ try {
     await submission.result;
     assert.deepEqual(submission.baseline().values, submission.values);
     assert.deepEqual(submission.applied, [payload]);
-    assert.deepEqual(submission.messages, ["", "Extraction submitted."]);
+    assert.deepEqual(submission.notifications, [{ status: "success", message: "Extraction submitted." }]);
     assert.deepEqual(submission.saving, [true, false]);
     assert.deepEqual(submission.decisions, [{ queueKey: "extraction-queue", itemId: "report-one" }]);
     assert.equal(submission.review.listeners.has("beforeunload"), false);
@@ -463,7 +459,7 @@ try {
     assert.deepEqual(submission.values, { notes: "Submitted finding", design: "RCT", outcomes: ["Safety"] });
     assert.deepEqual(submission.applied, []);
     assert.deepEqual(submission.decisions, []);
-    assert.deepEqual(submission.messages, ["", "Save rejected"]);
+    assert.deepEqual(submission.notifications, [{ status: "error", message: "Save rejected" }]);
     assert.deepEqual(submission.saving, [true, false]);
     assert.equal(submission.review.unload().defaultPrevented, true);
     submission.review.choices.push(false);

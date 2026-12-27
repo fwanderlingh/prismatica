@@ -28,7 +28,6 @@ type DedupSectionProps = {
     status: DedupCandidate["status"];
     excludedStudyId?: string;
   } | null;
-  dedupMessage: string;
   isRejectingAllDedupCandidates: boolean;
   updateDedupCandidate: (candidateId: string, status: DedupCandidate["status"], excludedStudyId?: string) => void;
   updateDedupStudy: (study: Study, form: DedupStudyEditForm) => Promise<void>;
@@ -43,7 +42,6 @@ export function DedupSection({
   recordsIdentified,
   projectDedupCandidates,
   pendingDedupAction,
-  dedupMessage,
   isRejectingAllDedupCandidates,
   updateDedupCandidate,
   updateDedupStudy,
@@ -130,7 +128,6 @@ export function DedupSection({
   const activeStatusLabel = dedupStatusFilterLabels[activeStatus];
   const selectedStatusLabel = selectedCandidate ? getCandidateStatusLabel(selectedCandidate) : "";
   const selectedCandidateAction = pendingDedupAction?.candidateId === selectedCandidate?.id ? pendingDedupAction : null;
-  const dedupMessageIsError = /cannot|denied|error|failed|forbidden|invalid|not found|unknown/i.test(dedupMessage);
 
   function getStudyProvenance(study: Study) {
     const importBatch = study.importBatchId ? importBatchById.get(study.importBatchId) : undefined;
@@ -190,13 +187,6 @@ export function DedupSection({
           </button>
         </div>
       </section>
-
-      {dedupMessage ? (
-        <div className={dedupMessageIsError ? "validationItem blocked" : "validationItem ok"} role="status" aria-live="polite">
-          {dedupMessageIsError ? <X size={17} /> : <Check size={17} />}
-          <span>{dedupMessage}</span>
-        </div>
-      ) : null}
 
       <section className="dedupGrid">
         <div className="dedupDetailColumn">

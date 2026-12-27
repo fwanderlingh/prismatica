@@ -62,8 +62,18 @@ This uses Next.js experimental local HTTPS support.
 - Extraction submissions with temporary checkout-based queue control, consensus routes, and configurable extraction voting
 - Export and report validation endpoints
 - Theme preferences (light, dark, system)
+- Dismissible notifications for review, account, and administration actions
 - Path-based routing and refined UI components
 - Accessible navigation links, a skip link, keyboard menus, visible focus, and responsive review layouts
+
+Administrators set the notification duration for everyone under **System Settings
+→ Review Settings → Notification duration**. Choose 3, 5, 8, or 12 seconds,
+or **Until dismissed**, then select **Save settings**. The default is 5 seconds.
+Open workspaces pick up the change the next time they load settings.
+Up to three cards appear at the bottom of the screen. Hover over a card or
+focus its dismiss button to pause its timer. Timers also pause in hidden tabs.
+Temporary passwords stay in the copy dialog. Field validation, upload progress,
+and checkout instructions stay beside the relevant controls.
 
 Automatic PDF retrieval accepts public HTTP/HTTPS destinations only. Private,
 loopback, link-local, and reserved addresses are blocked, including DNS answers
@@ -466,9 +476,10 @@ workflow summaries, reviewer reservations, and audit events. Concurrent changes 
 a fresh calculation before retrying. Run
 `npm run check:decisions` to verify persistence and concurrency behavior.
 
-Schema file:
+The startup migrations for user and site settings are
 
 - `db/users_preferences.sql`
+- `db/review_notification_duration.sql`
 
 ### PostgreSQL As Primary Review State Store
 

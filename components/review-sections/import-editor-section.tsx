@@ -1,7 +1,6 @@
 import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Database, FileSearch, FileText, PenLine, Trash2, X } from "lucide-react";
 import type { ImportBatch, Study } from "@/lib/prismaData";
-import type { FeedbackMessage } from "@/lib/feedback";
-import { EmptyState, FeedbackNotice, SectionTitle } from "@/components/prisma-review-ui";
+import { EmptyState, SectionTitle } from "@/components/prisma-review-ui";
 import { formatAuthorList } from "@/lib/reviewDisplay";
 
 type FormSubmitEvent = {
@@ -27,7 +26,6 @@ type ImportEditorSectionProps = {
   batch: ImportBatch;
   batchStudies: Study[];
   warningMessages: string[];
-  importDetailFeedback: FeedbackMessage | null;
   importDetailForm: ImportDetailForm;
   studyEditId: string;
   studyEditForm: StudyEditForm;
@@ -56,7 +54,6 @@ export function ImportEditorSection({
   batch,
   batchStudies,
   warningMessages,
-  importDetailFeedback,
   importDetailForm,
   studyEditId,
   studyEditForm,
@@ -231,7 +228,6 @@ export function ImportEditorSection({
         </div>
       </section>
 
-      <FeedbackNotice feedback={importDetailFeedback} />
 
       <section className="importEditorLayout">
         <div className="panel">

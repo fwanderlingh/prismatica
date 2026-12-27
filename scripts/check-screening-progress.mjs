@@ -163,7 +163,7 @@ try {
     initials: "SR", organization: "Test", title: "", timezone: "UTC", avatarColor: "#456"
   };
   const portfolioHtml = render(DashboardSection, {
-    currentUser: user, userProjects: [project], users: [user], dashboardMessage: "",
+    currentUser: user, userProjects: [project], users: [user],
     getProjectPhaseProgress: item => getProjectPhaseProgress(item, counts, [], String, studies),
     formatProjectPhase: String, projectPhaseBadgeTone: () => "info", openProject: noop, formatEuDate: String
   });
@@ -177,7 +177,7 @@ try {
     decisions: [], selectedProjectId: project.id, currentUserId: project.ownerId, blindMode: true,
     studyIndex: 0, setStudyIndex: noop, titleAbstractEvaluations: new Map(studies.map(item => [item.id, evaluation])),
     formatDecision: String, decisionTone: () => "info", currentStudy: studies[0], stageEvaluation: evaluation,
-    screeningNote: "", setScreeningNote: noop, screeningMessage: "", canRecordScreeningDecision: true,
+    screeningNote: "", setScreeningNote: noop, canRecordScreeningDecision: true,
     checkoutError: "", currentStageDecisions: [], pendingScreeningDecision: null, isUndoingScreeningDecision: false,
     reviewedCount: 0, onOpenReviewed: noop, conflicts: [], onResolveConflict: noop,
     formatConflictResolutionHint: String, selectedProjectAbstractRequiredVotes: 2,

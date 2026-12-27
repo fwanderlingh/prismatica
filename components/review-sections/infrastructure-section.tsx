@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Database, Download, Server } from "lucide-react";
+import { useNotifications } from "@/components/notifications";
 import { SectionTitle } from "@/components/prisma-review-ui";
 import type { InfrastructureInfo } from "@/lib/infrastructure";
 import type { DatabaseBackupJob } from "@/lib/databaseBackup";
@@ -9,6 +10,8 @@ function dateLabel(value: string) {
 }
 
 export function DatabaseBackupPanel() {
+  const { notify } = useNotifications();
+  const requestedBackup = useRef<string | null>(null);
   const [backup, setBackup] = useState<DatabaseBackupJob | null>(null);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -37,6 +40,15 @@ export function DatabaseBackupPanel() {
     return () => { controller.abort(); clearTimeout(timer); };
   }, [creating, refresh]);
 
+  useEffect(() => {
+    // Polls also return older backups and jobs requested by other administrators.
+    if (!backup || requestedBackup.current !== backup.id || backup.status === "running") return;
+    requestedBackup.current = null;
+    notify(backup.status === "ready"
+      ? { status: "success", message: "Database backup ready to download." }
+      : { status: "error", message: backup.error || "Database backup failed." }, "database-backup");
+  }, [backup, notify]);
+
   async function createBackup() {
     setCreating(true);
     setError("");
@@ -44,9 +56,10 @@ export function DatabaseBackupPanel() {
       const response = await fetch("/api/admin/backups", { method: "POST" });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Backup creation could not start.");
+      requestedBackup.current = result.backup.id;
       setBackup(result.backup);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Backup creation could not start.");
+      notify({ status: "error", message: reason instanceof Error ? reason.message : "Backup creation could not start." }, "database-backup");
     } finally { setCreating(false); }
   }
 

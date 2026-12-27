@@ -82,7 +82,7 @@ try {
         studyIndex: 0, setStudyIndex: noop, titleAbstractEvaluations: new Map([[study.id, { state: "conflict", label: "Conflicting independent votes" }]]),
         formatDecision, decisionTone: () => "info", currentStudy: study,
         stageEvaluation: { state: "conflict", label: "Conflicting independent votes" },
-        screeningNote: "", setScreeningNote: noop, screeningMessage: "", canRecordScreeningDecision: true, checkoutError: "",
+        screeningNote: "", setScreeningNote: noop, canRecordScreeningDecision: true, checkoutError: "",
         currentUserDecision: vote, currentStageDecisions: [vote, peerVote], pendingScreeningDecision: null,
         isUndoingScreeningDecision: false, reviewedCount: 0, onOpenReviewed: noop, conflicts: workflowConflicts.filter(conflict => conflict.projectId === project.id && conflict.stage === "title_abstract"), onResolveConflict: noop,
         formatConflictResolutionHint: () => "Another independent review is needed.", selectedProjectAbstractRequiredVotes: 2,
@@ -91,7 +91,7 @@ try {
       const fullTextProps = {
         hasProjectSeedData: false, phaseProgress: { percent: 0, label: "0%" }, projectReportQueue: [report], totalFullTextReportCount: 1,
         activeReport: report, decisions: [vote, peerVote].map(decision => ({ ...decision, stage: "full_text" })),
-        selectedProject, currentUser: user, fullTextMessage: "", checkoutError: "", setActiveReportId: noop, setFullTextMessage: noop,
+        selectedProject, currentUser: user, checkoutError: "", setActiveReportId: noop,
         pdfInputRef: { current: null }, pendingFullTextAction: null, uploadReportPdf: noop, updateFullTextReport: noop,
         formatDecision, formatConflictResolutionHint: () => "Another independent review is needed.", decisionTone: () => "info",
         fullTextReason: "Out of scope", setFullTextReason: noop, exclusionReasons: ["Out of scope"], studies: [study],

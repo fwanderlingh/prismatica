@@ -91,7 +91,7 @@ try {
   } });
   const props = {
     activeCounts: { studiesIncluded: 102 }, selectedProject: project,
-    currentUser: { id: project.ownerId }, consensusMessage: "", activeExtractionTemplate: template,
+    currentUser: { id: project.ownerId }, activeExtractionTemplate: template,
     projectExtractionReports: reports, extractionResponses: responses, extractionConsensus: records,
     activeExtractionReport: reports[0], projectScreeningStudies: studies, activeExtractionConsensus: records[0],
     setActiveView: noop, setActiveExtractionReportId: id => {

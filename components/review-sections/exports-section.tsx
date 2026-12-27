@@ -10,7 +10,6 @@ type ExportsSectionProps = {
   activeCounts: PrismaCounts;
   reportsExcludedTotal: number;
   exportConsistency: ExportConsistency;
-  exportMessage: string;
   isExportingConsensusCsv: boolean;
   canExportExtractionCsv: boolean;
   exportUnavailableReasons: string[];
@@ -23,7 +22,6 @@ type ExportsSectionProps = {
   exclusionReasons?: string[];
   canCorrectExclusionReasons?: boolean;
   pendingReasonCorrectionReportId?: string;
-  reasonCorrectionMessage?: string;
   onCorrectExclusionReason?: (reportId: string, exclusionReasonId: string) => void;
   pendingConsensusReports?: { id: string; title: string; importItemId?: number }[];
   onOpenConsensusReport?: (reportId: string) => void;
@@ -34,7 +32,6 @@ export function ExportsSection({
   activeCounts,
   reportsExcludedTotal,
   exportConsistency,
-  exportMessage,
   isExportingConsensusCsv,
   canExportExtractionCsv,
   exportUnavailableReasons,
@@ -47,12 +44,10 @@ export function ExportsSection({
   exclusionReasons = [],
   canCorrectExclusionReasons = false,
   pendingReasonCorrectionReportId = "",
-  reasonCorrectionMessage = "",
   onCorrectExclusionReason,
   pendingConsensusReports = [],
   onOpenConsensusReport
 }: ExportsSectionProps) {
-  const exportMessageIsSuccess = /downloaded|generated|exported/i.test(exportMessage);
   const exportReadinessCopy = canExportExtractionCsv
     ? exportConsistency.failedCount > 0
       ? "Export can be downloaded now, but PRISMA consistency checks still need review before final reporting."
@@ -128,13 +123,6 @@ export function ExportsSection({
         </div>
       ) : null}
 
-      {exportMessage ? (
-        <div className={exportMessageIsSuccess ? "validationItem ok" : "validationItem blocked"}>
-          {exportMessageIsSuccess ? <Check size={17} /> : <AlertTriangle size={17} />}
-          <span>{exportMessage}</span>
-        </div>
-      ) : null}
-
       <section className="exportLayout">
         <div className="viewStack">
           <div className="panel">
@@ -183,7 +171,6 @@ export function ExportsSection({
             exclusionReasons={exclusionReasons}
             canCorrect={canCorrectExclusionReasons && Boolean(onCorrectExclusionReason)}
             pendingReportId={pendingReasonCorrectionReportId}
-            message={reasonCorrectionMessage}
             onCorrect={(reportId, reasonId) => onCorrectExclusionReason?.(reportId, reasonId)}
           />
 
