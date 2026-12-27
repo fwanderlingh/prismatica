@@ -1,10 +1,10 @@
 import { updateReviewSettingsForUser } from "@/lib/serverStore";
 import { syncReviewSettingsToPostgres } from "@/lib/postgresUsersSync";
-import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, readJsonBody, requireUserSession } from "@/lib/serverRoute";
 
 export async function PATCH(request: Request) {
   try {
-    const adminUserId = await requireSessionUserId();
+    const session = await requireUserSession();
     const body = await readJsonBody(request);
     const settings = {
       ...(Object.prototype.hasOwnProperty.call(body, "auditHistoryLimit")
@@ -20,7 +20,7 @@ export async function PATCH(request: Request) {
         ? { pdfUploadMaxSizeMb: Number(body.pdfUploadMaxSizeMb) }
         : {})
     };
-    const payload = await updateReviewSettingsForUser(adminUserId, settings);
+    const payload = await updateReviewSettingsForUser(session, settings);
     await syncReviewSettingsToPostgres();
     return jsonOk(payload);
   } catch (error) {

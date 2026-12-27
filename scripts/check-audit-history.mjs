@@ -167,8 +167,9 @@ try {
   let dbState = fixture(100);
   let savedMutation;
   postgresState.runPostgresStateIo = async (action, payload) => {
-    if (action === 'read') return structuredClone(dbState);
-    if (action === 'write-dedup-decisions') {
+    if (action === 'read-candidate-project') return project.id;
+    if (action === 'read-screening-state') return { state: structuredClone(dbState), revision: '1' };
+    if (action === 'write-screening-patch') {
       savedMutation = JSON.parse(JSON.stringify(payload));
       return { updated: true };
     }
@@ -177,14 +178,14 @@ try {
   process.env.PRISMATICA_STORAGE_MODE = 'postgres';
   for (const status of ['confirmed', 'rejected', 'auto_confirmed', 'pending']) {
     await store.updateDedupCandidateForUser(admin.id, pair.id, status);
-    assert.equal(savedMutation.event.entity, pair.id);
-    assert.ok(!savedMutation.event.id.startsWith('old-'), 'persist the new event, not the oldest');
-    assert.equal(savedMutation.candidates[0].candidate.resolvedByUserId, status === 'pending' ? undefined : admin.id);
+    assert.equal(savedMutation.events[0].entity, pair.id);
+    assert.ok(!savedMutation.events[0].id.startsWith('old-'), 'persist the new event, not the oldest');
+    assert.equal(savedMutation.changes.dedupCandidates.upserts[0].resolvedByUserId, status === 'pending' ? undefined : admin.id);
   }
   await store.rejectPendingDedupCandidatesForUser(admin.id, project.id);
-  assert.equal(savedMutation.event.entity, project.id);
-  assert.match(savedMutation.event.action, /Included both citations/);
-  assert.equal(savedMutation.candidates[0].candidate.resolvedByUserId, admin.id);
+  assert.equal(savedMutation.events[0].entity, project.id);
+  assert.match(savedMutation.events[0].action, /Included both citations/);
+  assert.equal(savedMutation.changes.dedupCandidates.upserts[0].resolvedByUserId, admin.id);
 
   // Exercise the SQL append/prune path with an isolated client double.
   for (const limit of [undefined, 3, 200]) {

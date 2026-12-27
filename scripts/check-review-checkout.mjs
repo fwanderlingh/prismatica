@@ -166,6 +166,19 @@ try {
     }
   });
 
+  await check("discarded checkout snapshots leave the refresh timer running", async () => {
+    const review = harness();
+    review.requests[0].resolve(null);
+    await flushPromises();
+    assert.deepEqual(review.acquired, []);
+    assert.deepEqual(review.errors, []);
+    review.refresh();
+    review.requests[1].resolve({ message: "Current snapshot" });
+    await flushPromises();
+    assert.deepEqual(review.acquired, [{ message: "Current snapshot" }]);
+    review.dispose();
+  });
+
   for (const target of [
     baseTarget,
     { ...baseTarget, stage: "full_text", reportId: "report-one" },

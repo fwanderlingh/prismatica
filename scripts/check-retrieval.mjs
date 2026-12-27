@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { readReports } from '../lib/postgresQueries.mjs';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
@@ -47,6 +48,31 @@ try {
   }
   const update = input => store.updateReportForUser(admin.id, project.id, report.id, input);
   const currentReport = payload => payload.reports.find(item => item.id === report.id);
+
+  // The SQL query itself must restrict both IDs before any PDF metadata is returned.
+  await readReports({ query: async (sql, params) => {
+    assert.match(sql, /project_id.*= ANY\(\$1::text\[\]\) AND id = \$2/);
+    assert.deepEqual(params, [[project.id], report.id]);
+    return { rows: [] };
+  } }, [project.id], report.id);
+  await assert.rejects(readReports({}, undefined, report.id), /requires a project/);
+
+  reset();
+  const unrelated = { ...admin, id: 'outside-user', email: 'outside@example.test', isAdmin: false };
+  const fixture = JSON.parse(fs.readFileSync(process.env.PRISMATICA_DATA_FILE));
+  fixture.users.push(unrelated);
+  fs.writeFileSync(process.env.PRISMATICA_DATA_FILE, JSON.stringify(fixture));
+  const seedId = seeds.reviewProjects[0].id;
+  assert.equal(await store.canAccessProjectRoute(seedId, unrelated.id), true);
+  assert.equal(await store.canAccessProjectRoute(seedId, 'missing-account'), false);
+  assert.equal(await store.canAccessProjectRoute(project.id, unrelated.id), false);
+  await assert.rejects(store.getReportsForProjectForUser(unrelated.id, project.id), { status: 403 });
+  await assert.rejects(store.getReportPdfForUser(unrelated.id, project.id, report.id), { status: 403 });
+  fixture.projects.push({ ...project, id: seedId });
+  fs.writeFileSync(process.env.PRISMATICA_DATA_FILE, JSON.stringify(fixture));
+  assert.equal(await store.canAccessProjectRoute(seedId, unrelated.id), false, 'seed fallback never grants a private project');
+  assert.deepEqual(await store.getReportsForProjectForUser(admin.id, seedId), []);
+  await assert.rejects(store.getReportPdfForUser(admin.id, seedId, report.id), { status: 404 });
 
   // Exercise the production selector and save handler together, including persistence failures.
   const parser = require('next/dist/compiled/babel/parser');

@@ -736,6 +736,10 @@ try {
       setSelectedProjectId: value => scope.selectedProjectId = value,
       setPendingAuthAction: value => scope.pendingAuthAction = value,
       setIsAuthenticated: value => scope.isAuthenticated = value,
+      initialWorkspace: { currentUserId: "guest", projects: [] },
+      sessionGeneration: 0, commentVersions: { current: new Map() },
+      setSessionGeneration: update => scope.sessionGeneration = update(scope.sessionGeneration),
+      setWorkspace: value => scope.workspace = value,
       clearLoginPassword: noop,
       apiRequest(target, options) {
         apiRequests.push({ url: target, method: options.method });
@@ -782,6 +786,8 @@ try {
     assert.deepEqual(auth.routeRequests, [], "logout waits for its request before changing the page");
     auth.completeLogout();
     await logout;
+    assert.equal(auth.scope.sessionGeneration, 1, "logout invalidates pending workspace responses");
+    assert.equal(auth.scope.workspace, auth.scope.initialWorkspace, "signing out clears cached review data before switching accounts");
     assert.deepEqual(auth.apiRequests, [{ url: "/api/auth/logout", method: "POST" }]);
     assert.deepEqual(auth.routeRequests, [], "logout leaves navigation to the central auth guard");
     auth.render();

@@ -78,6 +78,12 @@ async function checkDatabase(database) {
     const migrations = () => client.query('SELECT name, applied_at FROM prismatica_schema_migrations ORDER BY name');
     const applied = await migrations();
     assert.ok(applied.rowCount > 0);
+    assert.ok(applied.rows.some(row => row.name === 'project_access.sql'));
+    const indexes = await client.query(`
+      SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
+        AND (indexname LIKE '%_project_position_idx' OR indexname = 'workflow_events_entity_idx')
+    `);
+    assert.equal(indexes.rowCount, 9, 'the project access indexes are installed on fresh and upgraded databases');
     const missing = await client.query(`SELECT name FROM unnest($1::text[]) AS name WHERE to_regclass(name) IS NULL`, [[
       'app_users', 'auth_settings', 'review_studies', 'pdf_deletion_queue',
       'website_maintenance', 'website_user_presence', 'website_visit_counter'
@@ -130,7 +136,7 @@ async function checkDatabase(database) {
     assert.equal((await cli('read-session-account', viewer)).account.isAdmin, true);
     assert.equal((await cli('read-workspace-state', viewer)).state.studies[0].title, study.title);
     assert.equal((await cli('read-import-state', { projectId: project.id })).state.projects[0].id, project.id);
-    const { state, revision } = await cli('read-screening-state', { projectId: project.id });
+    const { state, revision } = await cli('read-screening-state', { projectId: project.id, ...viewer });
     assert.equal(state.studies[0].id, study.id);
     const checkout = { projectId: project.id, userId: user.id, studyId: study.id, stage: study.stage };
     const decision = { id: 'vote', ...checkout, decisionValue: 'include', isCurrent: true };

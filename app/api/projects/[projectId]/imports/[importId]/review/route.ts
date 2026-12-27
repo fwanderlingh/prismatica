@@ -1,9 +1,9 @@
-import { jsonError, jsonOk, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, requireUserSession } from "@/lib/serverRoute";
 import { ApiError, markImportBatchReviewedForUser } from "@/lib/serverStore";
 
 export async function POST(request: Request, context: { params: Promise<{ projectId: string; importId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, importId } = await context.params;
     const rawBody = await request.text();
     let body: Record<string, unknown> = {};
@@ -16,7 +16,7 @@ export async function POST(request: Request, context: { params: Promise<{ projec
       }
     }
     return jsonOk(
-      await markImportBatchReviewedForUser(userId, projectId, importId, {
+      await markImportBatchReviewedForUser(session, projectId, importId, {
         sourceName: typeof body.sourceName === "string" ? body.sourceName : undefined,
         filename: typeof body.filename === "string" ? body.filename : undefined
       })

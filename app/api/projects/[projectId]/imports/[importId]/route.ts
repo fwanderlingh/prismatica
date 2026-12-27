@@ -1,13 +1,13 @@
-import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, readJsonBody, requireUserSession } from "@/lib/serverRoute";
 import { deleteImportBatchForUser, updateImportBatchForUser } from "@/lib/serverStore";
 
 export async function PATCH(request: Request, context: { params: Promise<{ projectId: string; importId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, importId } = await context.params;
     const body = await readJsonBody(request);
     return jsonOk(
-      await updateImportBatchForUser(userId, projectId, importId, {
+      await updateImportBatchForUser(session, projectId, importId, {
         sourceName: String(body.sourceName ?? ""),
         filename: String(body.filename ?? "")
       })
@@ -19,9 +19,9 @@ export async function PATCH(request: Request, context: { params: Promise<{ proje
 
 export async function DELETE(_request: Request, context: { params: Promise<{ projectId: string; importId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, importId } = await context.params;
-    return jsonOk(await deleteImportBatchForUser(userId, projectId, importId));
+    return jsonOk(await deleteImportBatchForUser(session, projectId, importId));
   } catch (error) {
     return jsonError(error);
   }

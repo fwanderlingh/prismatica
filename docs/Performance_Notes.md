@@ -55,7 +55,8 @@ authentication, workspace reads, imports, checkouts, and decisions.
 state operation. The application passes objects directly to the query functions
 in `lib/postgresQueries.mjs`. Login, session checks, workspace reads and writes
 can now wait for PostgreSQL without blocking Node's request-processing thread.
-The standalone command and the MinIO backfill call the same query functions.
+The standalone command calls the same query functions. The MinIO backfill
+selects only attachment metadata and conditionally updates report paths.
 
 ## Authentication and workspace loading
 
@@ -71,11 +72,52 @@ still waiting. It also checks connection reuse, rollback and a 21 MiB workspace
 read. `npm run check:email` tests registration, confirmation, password recovery
 and cookie revocation while review tables are unavailable.
 
+## Project access and screening
+
+PostgreSQL checks the signed-in account and project membership before loading
+the requested review. A screening snapshot contains that review's rows, team,
+and relevant audit history. Former contributors' IDs keep historical votes
+valid without exposing their profiles. Writes lock the project row, recheck
+access and the session version, and compare the review's revision before
+saving changed rows. Another review's votes can proceed independently.
+
+Report listings and PDF downloads check membership and fetch report metadata
+in one database snapshot. Downloads filter by both project and report ID.
+The connection returns to the pool before file transfer begins.
+
+In an isolated production build with two synthetic 3,000-study projects,
+the initial workspace was 27.3 MB of uncompressed JSON. Checkout and voting
+each returned about 13.6 MB for one project. These sizes depend on abstract
+length and review history. The browser uses `projectScopeId` to update the
+matching review while preserving the other reviews.
+
+`npm run check:project-access` covers cross-project IDs, blind votes,
+legacy memberships, stale sessions and concurrent updates. The startup
+migration `db/project_access.sql` indexes project lookups and audit events.
+
+## Targeted PostgreSQL writes
+
+Review edits compare the original and updated records in one project. The
+transaction saves changed rows, checkout changes and new events together.
+This includes changes derived from editing a template or vote threshold.
+Importing more studies preserves unchanged duplicate decisions. PDF
+replacement queues cleanup of the previous attachment in the same commit.
+
+Management requests read account, project and settings metadata and check the
+versions of the relevant rows under lock. An invitation can create a user
+and add a team member in a single transaction. Deleting a project removes
+its dependent rows. Deleting an account checks its current memberships
+and preserves reviews with other owners.
+
+`npm run check:targeted-mutations` installs triggers that reject truncation
+in a temporary database and compares PostgreSQL row versions across edits.
+It also tests rollback, concurrent uploads, session revocation and simultaneous
+first reads of an older import with a record count but no study rows.
+
 ## Remaining architectural work
 
-Screening still loads a global snapshot. Many mutations also rewrite complete
-state tables. These operations can contend for database locks and occupy
-pool connections. Project-scoped reads and targeted writes would reduce both
-the data transferred and the time spent holding locks.
-Large queues also still render all their rows; windowed rendering would require
+Initial workspace loading and management responses still fetch all accessible
+reviews. Screening still returns all studies in the selected review. Smaller
+responses and pagination could reduce transfer and browser memory use further.
+Large queues also still render all their rows. Windowed rendering would require
 checking selection, keyboard navigation, and accessibility carefully.

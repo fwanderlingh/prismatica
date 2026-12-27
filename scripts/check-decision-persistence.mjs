@@ -455,13 +455,19 @@ try {
         queries.push({ sql, params });
         if (lockFailure && sql.startsWith('LOCK TABLE')) throw Object.assign(new Error('Concurrent lock'), { code: '55P03' });
         if (sqlFailure && /INSERT INTO review_decisions/.test(sql)) throw new Error('Simulated decision persistence failure');
-        if (sql.startsWith('SELECT id, name, is_admin, email_auth')) return { rows: currentActor ? [currentActor] : [] };
+        if (sql.startsWith('SELECT id, is_admin, email_auth')) return { rows: currentActor ? [{
+          id: currentActor.id, is_admin: currentActor.is_admin, session_version: currentActor.email_auth?.sessionVersion,
+          verification_required: currentActor.email_auth?.verificationRequired
+        }] : [] };
         if (sql.includes('FROM review_projects') && sql.includes('ORDER BY position ASC')) return {
           rows: currentProject ? [{ id: currentProject.id, payload: currentProject }] : []
         };
         if (sql.startsWith('SELECT transactional_email_enabled')) return { rows: [{ transactional_email_enabled: verificationEnabled }] };
         if (sql.startsWith('SELECT md5(')) return { rows: [{ revision: currentRevision }] };
-        if (/^SELECT id, project_id FROM/.test(sql)) return { rows: foreignRecord ? [{ id: params[0][0], project_id: 'another-project' }] : [] };
+        if (foreignRecord && /INSERT INTO review_studies/.test(sql)) {
+          assert.match(sql, /WHERE COALESCE\(review_studies\.project_id, .* = EXCLUDED\.project_id/);
+          return { rows: [], rowCount: 0 };
+        }
         if (/AS position FROM/.test(sql)) return { rows: [{ position: 10 }] };
         if (sql.startsWith('SELECT audit_history_limit')) return { rows: [{ audit_history_limit: 100 }] };
         return { rows: [], rowCount: 1 };
@@ -483,13 +489,14 @@ try {
     assert.equal(decisionWrites.length, 2);
     for (const query of decisionWrites) {
       assert.match(query.sql, /ON CONFLICT \(id\) DO UPDATE/);
+      assert.match(query.sql, /WHERE COALESCE\(review_decisions\.project_id, .* = EXCLUDED\.project_id/);
       assert.ok(!query.sql.includes('position = EXCLUDED.position'), 'superseding a decision preserves its historical row order');
     }
     assert.ok(decisionWrites[1].params[5] > decisionWrites[0].params[5], 'new decision rows append after existing historical decisions');
     assert.equal(writes.filter(({ sql }) => /INSERT INTO review_studies/.test(sql)).length, 1, 'unaffected citations are not reinserted');
     assert.ok(writes.some(({ sql }) => /INSERT INTO review_reports/.test(sql)));
     const scopedDelete = writes.find(({ sql }) => /DELETE FROM review_reports/.test(sql));
-    assert.match(scopedDelete.sql, /AND project_id = \$2/);
+    assert.match(scopedDelete.sql, /AND COALESCE\(project_id, .* = \$2/);
     assert.equal(scopedDelete.params[1], projectId);
     const projectUpdate = writes.find(({ sql }) => /UPDATE review_projects/.test(sql));
     const persistedProject = JSON.parse(projectUpdate.params[8]);
@@ -531,7 +538,7 @@ try {
 
   await check('project revisions cover workflow, checkout, identity, and policy inputs', async () => {
     const client = bridgeClient();
-    await readScreeningRevision(client, projectId);
+    await readScreeningRevision(client, projectId, actor.id);
     const query = client.queries[0];
     for (const table of ['review_projects', 'review_studies', 'review_reports', 'review_decisions',
       'review_extraction_templates', 'review_extraction_responses', 'review_extraction_consensus',
@@ -540,7 +547,8 @@ try {
     }
     assert.ok(query.sql.includes('xmin::text'), 'updates invalidate the revision even when entity IDs stay the same');
     assert.ok(!query.sql.includes('workflow_events'), 'audit appends alone do not force workflow recomputation');
-    assert.equal(query.params[0], projectId);
+    assert.deepEqual(query.params, [projectId, actor.id]);
+    assert.match(query.sql, /FROM app_users WHERE id IN/, 'unrelated accounts must not invalidate a project revision');
   });
 
   await check('a stale full-state writer cannot erase a newly committed vote', async () => {

@@ -28,7 +28,7 @@ try {
     typeRoots: [path.join(root, "node_modules/@types")], rootDir: root, outDir: out,
     paths: { "@/*": [path.join(root, "*")] }
   }, files: [
-    "lib/serverStore.ts", "components/paper-comments.tsx",
+    "lib/serverStore.ts", "lib/projectWorkspace.ts", "components/paper-comments.tsx",
     "components/review-sections/screening-section.tsx", "components/review-sections/full-text-section.tsx",
     "components/review-sections/extraction-section.tsx"
   ].map(name => path.join(root, name)) }));
@@ -523,12 +523,22 @@ try {
     const requests = [], unintended = [];
     let events;
     const scope = {
-      apiRequest: async (...args) => { requests.push(args); return { studies: [
+      ...require(path.join(out, "lib/projectWorkspace.js")),
+      sessionGeneration: 0, activeReviewRef: { current: { sessionGeneration: 0 } },
+      commentVersions: { current: new Map() },
+      apiRequest: async (...args) => { requests.push(args); return { currentUser: user("reviewer-a"), studies: [
         { ...foreignPaper, comments: [comment("reviewer-a", "Wrong project text")] },
         { ...beforeTarget, abstract: "Older server metadata", comments: savedComments },
         { ...otherPaper, abstract: "Older unrelated metadata" }
       ], events: returnedEvents, decisions: [vote("stale-returned-vote", "reviewer-b")] }; },
-      setStudies: update => { studies = update(studies); }, setEvents: value => { events = value; },
+      setWorkspace(update) {
+        const before = { currentUserId: "reviewer-a", users: [user("reviewer-a")], projects: [{ id: targetProject }], studies, events, decisions: [], reports: [] };
+        const next = update(before);
+        assert.equal(next.decisions, before.decisions);
+        assert.equal(next.reports, before.reports);
+        studies = next.studies;
+        events = next.events;
+      },
       applyAppState: () => unintended.push("replace full app state"),
       setDecisions: () => unintended.push("replace decisions"), setReports: () => unintended.push("replace reports"),
       setFullTextReason: () => unintended.push("clear exclusion reason"),

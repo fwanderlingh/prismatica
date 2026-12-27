@@ -5,7 +5,7 @@ import { StudyDoiEditContext } from "@/components/doi-edit";
 import { PaperComments } from "@/components/paper-comments";
 import { NavigationProvider } from "@/components/navigation-link";
 import { useUserPresence } from "@/components/use-user-presence";
-import { useReviewCheckout, type ReviewCheckoutTarget } from "@/components/use-review-checkout";
+import { useReviewCheckout, type ReviewCheckoutRequest, type ReviewCheckoutTarget } from "@/components/use-review-checkout";
 import { useReviewQueueScroll, type SavedQueueDecision } from "@/components/use-review-queue-scroll";
 import { useExtractionDiscardConfirmation } from "@/components/use-extraction-discard-confirmation";
 import { hasUnsavedExtractionAnswers } from "@/lib/extractionDraft";
@@ -44,7 +44,6 @@ import {
   type DedupCandidate,
   type Decision,
   type ExtractionFieldType,
-  type ExtractionConsensus,
   type ExtractionResponse,
   type ExtractionResponseValue,
   type ExtractionTemplate,
@@ -61,6 +60,7 @@ import {
 } from "@/lib/prismaData";
 import { groupByKey } from "@/lib/collectionIndexes";
 import { getProjectAuditEvents } from "@/lib/auditHistory";
+import { mergePaperComment, mergeProjectWorkspace, validateProjectResponse, workspaceData, type WorkspaceData } from "@/lib/projectWorkspace";
 import { getExportConsistency } from "@/lib/exportConsistency";
 import { getExtractionConsensusQueue } from "@/lib/consensusQueue";
 import { getNavigationAttention, getProjectAttention } from "@/lib/projectAttention";
@@ -504,6 +504,12 @@ const guestUser: AppUser = {
   websiteTheme: "system"
 };
 
+const initialWorkspace: WorkspaceData = {
+  currentUserId: guestUser.id, users: [], projects: reviewProjects, imports: [], studies: [], reports: reportQueue,
+  extractionTemplates: [], extractionResponses: [], extractionConsensus: [],
+  decisions: initialDecisions, workflowConflicts: [], events: initialWorkflowEvents, dedupCandidates: seedDedupCandidates
+};
+
 class ApiRequestError extends Error {
   constructor(message: string, readonly status: number, readonly maintenance: boolean) {
     super(message);
@@ -582,7 +588,13 @@ export function PrismaReviewApp() {
   const [websiteVisitCountLoading, setWebsiteVisitCountLoading] = useState(false);
   const websiteVisitRequestStarted = useRef(false);
   const [pendingAuthAction, setPendingAuthAction] = useState<"login" | "register" | "logout" | null>(null);
-  const [users, setUsers] = useState<WorkspaceUser[]>([]);
+  const [workspace, setWorkspace] = useState(initialWorkspace);
+  const [sessionGeneration, setSessionGeneration] = useState(0);
+  const commentVersions = useRef(new Map<string, number>());
+  const {
+    currentUserId, users, projects, imports, studies, reports, extractionTemplates, extractionResponses,
+    extractionConsensus, decisions, workflowConflicts: serverWorkflowConflicts, events, dedupCandidates
+  } = workspace;
   const [authSettings, setAuthSettings] = useState<AppAuthSettings>(defaultAuthSettings);
   const [maintenanceEnabled, setMaintenanceEnabled] = useState(false);
   const [authSettingsMessage, setAuthSettingsMessage] = useState("");
@@ -596,14 +608,6 @@ export function PrismaReviewApp() {
     pdfUploadMaxSizeMb: defaultReviewSettings.pdfUploadMaxSizeMb
   });
   const [captchaChallenge, setCaptchaChallenge] = useState<PublicAuthConfigPayload["captcha"] | null>(null);
-  const [projects, setProjects] = useState<ReviewProject[]>(reviewProjects);
-  const [imports, setImports] = useState<ImportBatch[]>([]);
-  const [studies, setStudies] = useState<Study[]>([]);
-  const [reports, setReports] = useState<Report[]>(reportQueue);
-  const [extractionTemplates, setExtractionTemplates] = useState<ExtractionTemplate[]>([]);
-  const [extractionResponses, setExtractionResponses] = useState<ExtractionResponse[]>([]);
-  const [extractionConsensus, setExtractionConsensus] = useState<ExtractionConsensus[]>([]);
-  const [currentUserId, setCurrentUserId] = useState(guestUser.id);
   const [selectedProjectId, setSelectedProjectId] = useState(() => requestedProjectId ?? reviewProjects[0].id);
   const [teamUserSearch, setTeamUserSearch] = useState("");
   const [temporaryPasswordNotices, setTemporaryPasswordNotices] = useState<TemporaryPasswordNotice[]>([]);
@@ -645,10 +649,6 @@ export function PrismaReviewApp() {
   const [pendingDeleteImportId, setPendingDeleteImportId] = useState("");
   const [deleteProjectMessage, setDeleteProjectMessage] = useState("");
   const [isDeletingProject, setIsDeletingProject] = useState(false);
-  const [decisions, setDecisions] = useState<Decision[]>(initialDecisions);
-  const [serverWorkflowConflicts, setServerWorkflowConflicts] = useState<ProjectWorkflowConflict[]>([]);
-  const [events, setEvents] = useState<WorkflowEvent[]>(initialWorkflowEvents);
-  const [dedupCandidates, setDedupCandidates] = useState<DedupCandidate[]>(seedDedupCandidates);
   const [pendingDedupAction, setPendingDedupAction] = useState<{
     candidateId: string;
     status: DedupCandidate["status"];
@@ -790,6 +790,14 @@ export function PrismaReviewApp() {
   const hasRequestedProject = Boolean(requestedProjectId);
   const canAccessRequestedProject = hasRequestedProject ? Boolean(requestedProject) : true;
   const selectedProject = requestedProject ?? projects.find((project) => project.id === selectedProjectId) ?? userProjects[0] ?? projects[0] ?? reviewProjects[0];
+  const activeReviewRef = useRef({
+    projectId: selectedProject.id, view: activeView, userId: currentUser.id, isAdmin: currentUser.isAdmin, sessionGeneration
+  });
+  useLayoutEffect(() => {
+    activeReviewRef.current = {
+      projectId: selectedProject.id, view: activeView, userId: currentUser.id, isAdmin: currentUser.isAdmin, sessionGeneration
+    };
+  }, [selectedProject.id, activeView, currentUser.id, currentUser.isAdmin, sessionGeneration]);
   const teamUserSearchResults = useMemo(
     () => {
       if (normalizedTeamUserSearch.length < 2) {
@@ -1371,8 +1379,9 @@ export function PrismaReviewApp() {
     resetRegisterForm();
     resetNewProjectForm(currentUser);
     setTemporaryPasswordNotices([]);
-    setUsers([currentUser]);
-    setCurrentUserId(currentUser.id);
+    setSessionGeneration(previous => previous + 1);
+    commentVersions.current.clear();
+    setWorkspace({ ...initialWorkspace, currentUserId: currentUser.id, users: [currentUser] });
     setIsAuthenticated(true);
     // Keep navigation and review actions paused until the separate workspace request succeeds.
     requestWorkspace("Waiting for your reviews and permissions from the server.");
@@ -1535,16 +1544,13 @@ export function PrismaReviewApp() {
     checkoutWindowMinutes: checkoutTarget?.stage === "extraction"
       ? reviewSettings.extractionCheckoutWindowMinutes
       : reviewSettings.screeningCheckoutWindowMinutes,
-    acquire: (request) => apiRequest<AppMutationPayload>("/api/screening-checkouts", {
-      method: "POST",
-      body: JSON.stringify(request)
-    }),
+    acquire: acquireReviewCheckout,
     onStart: () => {
       if (checkoutTarget?.stage === "title_abstract") setScreeningCheckoutIssue(null);
       else if (checkoutTarget?.stage === "full_text") setFullTextCheckoutIssue(null);
     },
     onAcquired: (payload) => {
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       if (checkoutTarget?.stage === "title_abstract") {
         setScreeningMessage(payload.message ?? "");
         setScreeningCheckoutIssue({ key: checkoutIssueKey, error: payload.message ?? "" });
@@ -1895,7 +1901,19 @@ export function PrismaReviewApp() {
   }
 
   function applyAppState(payload: AppStatePayload | AppMutationPayload) {
+    // The same account can sign in again before an old request finishes.
+    if (activeReviewRef.current.sessionGeneration !== sessionGeneration) return false;
     if (!isWorkspacePayload(payload)) throw new Error("The server returned an incomplete workspace. Please try again.");
+    if ("projectScopeId" in payload) {
+      // The response belongs to the project selected when the request started.
+      // Refresh its cache even if the user moved on, without switching the UI back.
+      const projectId = selectedProject.id;
+      validateProjectResponse(payload, projectId);
+      const active = activeReviewRef.current;
+      if (active.userId !== payload.currentUser.id || active.isAdmin !== payload.currentUser.isAdmin) return false;
+      setWorkspace(previous => mergeProjectWorkspace(previous, payload, projectId));
+      return active.projectId === projectId && active.view === activeView;
+    }
     setAuthSettings(payload.authSettings ?? defaultAuthSettings);
 
     const nextReviewSettings = payload.reviewSettings ?? defaultReviewSettings;
@@ -1906,19 +1924,7 @@ export function PrismaReviewApp() {
       auditHistoryLimit: nextReviewSettings.auditHistoryLimit,
       pdfUploadMaxSizeMb: nextReviewSettings.pdfUploadMaxSizeMb
     });
-    setUsers(payload.users);
-    setProjects(payload.projects);
-    setImports(payload.imports);
-    setStudies(payload.studies);
-    setReports(payload.reports);
-    setExtractionTemplates(payload.extractionTemplates);
-    setExtractionResponses(payload.extractionResponses);
-    setExtractionConsensus(payload.extractionConsensus);
-    setDecisions(payload.decisions);
-    setServerWorkflowConflicts(payload.workflowConflicts ?? []);
-    setEvents(payload.events);
-    setDedupCandidates(payload.dedupCandidates);
-    setCurrentUserId(payload.currentUser.id);
+    setWorkspace(workspaceData(payload));
     syncNewProjectUserContext(payload.currentUser);
     setSelectedProjectId((previousProjectId) => {
       const visibleProjectIds = new Set(payload.projects.map((project) => project.id));
@@ -1933,6 +1939,7 @@ export function PrismaReviewApp() {
       }
       return payload.projects[0]?.id ?? reviewProjects[0].id;
     });
+    return true;
   }
 
   async function handleLogin(event?: FormSubmitEvent) {
@@ -2042,6 +2049,9 @@ export function PrismaReviewApp() {
     try {
       await apiRequest<{ ok: boolean }>("/api/auth/logout", { method: "POST" }).catch(() => undefined);
       setIsAuthenticated(false);
+      setSessionGeneration(previous => previous + 1);
+      commentVersions.current.clear();
+      setWorkspace(initialWorkspace);
       clearLoginPassword();
     } finally {
       setPendingAuthAction(null);
@@ -2915,7 +2925,10 @@ export function PrismaReviewApp() {
           method: "PATCH",
           body: JSON.stringify(requestBody)
         });
-        setUsers((previous) => previous.map((user) => user.id === saved.id ? saved : user));
+        setWorkspace(previous => previous.currentUserId !== saved.id ? previous : {
+          ...previous,
+          users: previous.users.map(user => user.id === saved.id ? saved : user)
+        });
         if (requestBody.organization !== undefined) syncNewProjectUserContext(saved);
       }
       if (action === "account") {
@@ -3066,7 +3079,7 @@ export function PrismaReviewApp() {
           decisionValue
         })
       });
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       if (payload.decisionAction) {
         setDecisionActions((previous) => [...previous, payload.decisionAction as DecisionAction]);
       }
@@ -3102,7 +3115,7 @@ export function PrismaReviewApp() {
           previousDecisionId: lastAction.previousDecisionId
         })
       });
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       setDecisionActions((previous) => previous.slice(0, -1));
       const nextProject = payload.projects.find((project) => project.id === selectedProject.id) ?? selectedProject;
       const nextProjectStudies = hasProjectSeedData ? screeningStudies : payload.studies.filter((study) => study.projectId === selectedProject.id);
@@ -3131,7 +3144,7 @@ export function PrismaReviewApp() {
           method: "POST"
         }
       );
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       setDecisionActions((previous) => previous.filter((action) => action.studyId !== studyId));
       const nextProject = payload.projects.find((project) => project.id === selectedProject.id) ?? selectedProject;
       const nextProjectStudies = hasProjectSeedData ? screeningStudies : payload.studies.filter((study) => study.projectId === selectedProject.id);
@@ -3156,7 +3169,7 @@ export function PrismaReviewApp() {
         `/api/projects/${encodeURIComponent(selectedProject.id)}/reports/${encodeURIComponent(reportId)}/exclusion-reason`,
         { method: "PATCH", body: JSON.stringify({ exclusionReasonId }) }
       );
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       setReasonCorrectionMessage(payload.message ?? "Exclusion reason corrected.");
     } catch (error) {
       setReasonCorrectionMessage(getErrorMessage(error));
@@ -3179,7 +3192,7 @@ export function PrismaReviewApp() {
           method: "POST"
         }
       );
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       setActiveReportId(reportId);
       setFullTextMessage(payload.message ?? "Report returned to the full-text queue.");
     } catch (error) {
@@ -3203,7 +3216,7 @@ export function PrismaReviewApp() {
           method: "POST"
         }
       );
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       setActiveExtractionReportId(reportId);
       setExtractionMessage(payload.message ?? "Extraction returned to the queue.");
     } catch (error) {
@@ -3343,7 +3356,7 @@ export function PrismaReviewApp() {
         method: "PATCH",
         body: JSON.stringify(input)
       });
-      applyAppState(payload);
+      if (applyAppState(payload) === false) return;
       setFullTextMessage(input.decisionValue ? "Full-text decision saved." : "Retrieval status updated.");
       if (input.decisionValue || input.retrievalStatus === "not_retrieved") {
         const nextProject = payload.projects.find((project) => project.id === selectedProject.id) ?? selectedProject;
@@ -3630,6 +3643,19 @@ export function PrismaReviewApp() {
     );
   }
 
+  async function acquireReviewCheckout(request: ReviewCheckoutRequest) {
+    const version = commentVersions.current.get(request.projectId);
+    const payload = await apiRequest<AppMutationPayload>("/api/screening-checkouts", {
+      method: "POST",
+      body: JSON.stringify(request)
+    });
+    // A background refresh started before a successful save may still contain
+    // the old comments and audit trail. The next refresh sees the committed edit.
+    if (activeReviewRef.current.sessionGeneration !== sessionGeneration ||
+        commentVersions.current.get(request.projectId) !== version) return null;
+    return payload;
+  }
+
   async function savePaperComment(projectId: string, studyId: string, comment: string) {
     const payload = await apiRequest<AppMutationPayload>(
       `/api/projects/${encodeURIComponent(projectId)}/studies/${encodeURIComponent(studyId)}/comment`,
@@ -3638,15 +3664,10 @@ export function PrismaReviewApp() {
         body: JSON.stringify({ comment })
       }
     );
-    const updatedStudy = payload.studies.find((study) => study.id === studyId && study.projectId === projectId);
-    if (updatedStudy) {
-      setStudies((previous) => previous.map((study) =>
-        study.id === studyId && study.projectId === projectId
-          ? { ...study, comments: updatedStudy.comments }
-          : study
-      ));
-    }
-    setEvents(payload.events);
+    if (activeReviewRef.current.sessionGeneration !== sessionGeneration) return;
+    if ("projectScopeId" in payload) validateProjectResponse(payload, projectId);
+    commentVersions.current.set(projectId, (commentVersions.current.get(projectId) ?? 0) + 1);
+    setWorkspace(previous => mergePaperComment(previous, payload, projectId, studyId));
   }
 
   function renderPaperComments(studyId?: string) {

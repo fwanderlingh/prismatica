@@ -1,4 +1,4 @@
-import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, readJsonBody, requireUserSession } from "@/lib/serverRoute";
 import { createImportBatchForUser } from "@/lib/serverStore";
 import type { ImportProgressEvent } from "@/lib/loadProgress";
 import type { AppMutationPayload } from "@/lib/apiTypes";
@@ -6,7 +6,7 @@ import type { ImportBatch } from "@/lib/prismaData";
 
 export async function POST(request: Request, context: { params: Promise<{ projectId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId } = await context.params;
     const body = await readJsonBody(request);
     const input = {
@@ -16,7 +16,7 @@ export async function POST(request: Request, context: { params: Promise<{ projec
       content: String(body.content ?? "")
     };
     if (!request.headers.get("accept")?.includes("application/x-ndjson")) {
-      return jsonOk(await createImportBatchForUser(userId, projectId, input));
+      return jsonOk(await createImportBatchForUser(session, projectId, input));
     }
     let disconnected = false;
     const encoder = new TextEncoder();
@@ -26,7 +26,7 @@ export async function POST(request: Request, context: { params: Promise<{ projec
           if (!disconnected) controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
         };
         try {
-          const payload = await createImportBatchForUser(userId, projectId, input, async (progress) => {
+          const payload = await createImportBatchForUser(session, projectId, input, async (progress) => {
             send({ type: "progress", progress });
             // Flush the stage message before synchronous parsing or duplicate detection.
             await new Promise<void>((resolve) => setTimeout(resolve, 0));

@@ -1,11 +1,11 @@
-import { jsonError, jsonOk, pdfFileResponse, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, pdfFileResponse, readJsonBody, requireSessionUserId, requireUserSession } from "@/lib/serverRoute";
 import { deleteReportPdfForUser, getReportPdfForUser, uploadReportPdfForUser } from "@/lib/serverStore";
 
 export async function GET(_request: Request, context: { params: Promise<{ projectId: string; reportId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, reportId } = await context.params;
-    const pdf = await getReportPdfForUser(userId, projectId, reportId);
+    const pdf = await getReportPdfForUser(session, projectId, reportId);
     return pdfFileResponse(pdf);
   } catch (error) {
     return jsonError(error);
@@ -14,11 +14,11 @@ export async function GET(_request: Request, context: { params: Promise<{ projec
 
 export async function POST(request: Request, context: { params: Promise<{ projectId: string; reportId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, reportId } = await context.params;
     const body = await readJsonBody(request);
     return jsonOk(
-      await uploadReportPdfForUser(userId, projectId, reportId, {
+      await uploadReportPdfForUser(session, projectId, reportId, {
         fileName: String(body.fileName ?? ""),
         mimeType: String(body.mimeType ?? ""),
         size: typeof body.size === "number" ? body.size : undefined,

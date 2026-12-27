@@ -4,7 +4,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { Client } from "pg";
-import { executePostgresOperation } from "../lib/postgresQueries.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const projectRoot = path.resolve(path.dirname(scriptPath), "..");
@@ -60,26 +59,31 @@ function usePostgresStateStore() {
 }
 
 // Release the read connection before the potentially long MinIO upload.
-async function postgresOperation(action, payload) {
+async function postgresQuery(sql, params) {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) throw new Error("DATABASE_URL is required when PRISMATICA_STORAGE_MODE=postgres.");
   const client = new Client({ connectionString, connectionTimeoutMillis: 10_000 });
   try {
     await client.connect();
-    return await executePostgresOperation(client, action, payload);
+    return await client.query(sql, params);
   } finally {
     await client.end();
   }
 }
 
-async function readState() {
+async function readState(projectId) {
   if (usePostgresStateStore()) {
-    const state = await postgresOperation("read");
-    if (!state) {
-      throw new Error("PostgreSQL state store returned no state.");
-    }
-    if (!state.__storageRevision) throw new Error("PostgreSQL state has no revision. Cannot safely backfill PDFs.");
-    return { state, revision: state.__storageRevision };
+    const result = await postgresQuery(`
+      SELECT id, COALESCE(project_id, payload->>'projectId') AS "projectId",
+        COALESCE(file_name, payload->>'fileName') AS "fileName",
+        COALESCE(pdf_name, payload->>'pdfName') AS "pdfName",
+        COALESCE(checksum, payload->>'checksum') AS checksum,
+        COALESCE(storage_path, payload->>'storagePath') AS "storagePath"
+      FROM review_reports
+      ${projectId ? "WHERE COALESCE(project_id, payload->>'projectId') = $1" : ""}
+      ORDER BY position, id
+    `, projectId ? [projectId] : []);
+    return { state: { reports: result.rows } };
   }
 
   const filePath = dataFilePath();
@@ -90,21 +94,40 @@ async function readState() {
   return { state: JSON.parse(raw), revision: crypto.createHash("sha256").update(raw).digest("hex") };
 }
 
-async function writeState(state, revision) {
-  const conflict = "The workspace changed during backfill. Rerun the backfill to update the remaining PDF references.";
-  if (usePostgresStateStore()) {
-    const result = await postgresOperation("write", { ...state, __expectedRevision: revision });
-    if (result.updated !== true) throw new Error(conflict);
-    return;
+async function savePostgresPaths(changes) {
+  // One atomic statement, after all uploads. Take the same project locks as
+  // screening, then update only attachments still pointing at the source PDF.
+  const result = await postgresQuery(`
+    WITH changes AS (
+      SELECT * FROM jsonb_to_recordset($1::jsonb) AS patch(
+        id text, "projectId" text, checksum text, "storagePath" text, "objectKey" text
+      )
+    ), locked_projects AS (
+      SELECT id FROM review_projects WHERE id IN (SELECT "projectId" FROM changes)
+      ORDER BY id FOR UPDATE
+    )
+    UPDATE review_reports AS report
+    SET storage_path = changes."objectKey",
+        payload = COALESCE(report.payload, '{}'::jsonb) || jsonb_build_object('storagePath', changes."objectKey")
+    FROM changes JOIN locked_projects ON locked_projects.id = changes."projectId"
+    WHERE report.id = changes.id
+      AND COALESCE(report.project_id, report.payload->>'projectId') = changes."projectId"
+      AND COALESCE(report.checksum, report.payload->>'checksum') = changes.checksum
+      AND COALESCE(report.storage_path, report.payload->>'storagePath') IS NOT DISTINCT FROM changes."storagePath"
+  `, [JSON.stringify(changes)]);
+  if (result.rowCount !== changes.length) {
+    throw new Error(`The workspace changed during backfill. Updated ${result.rowCount} of ${changes.length} PDF references. Rerun to check the remaining attachments.`);
   }
+}
 
+function writeFileState(state, revision) {
   const filePath = dataFilePath();
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
     fs.writeFileSync(tempPath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
     // Detect edits during upload. JSON mode still requires a single writer.
     const latest = crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-    if (latest !== revision) throw new Error(conflict);
+    if (latest !== revision) throw new Error("The workspace changed during backfill. Rerun to check the remaining attachments.");
     fs.renameSync(tempPath, filePath);
   } finally {
     fs.rmSync(tempPath, { force: true });
@@ -231,7 +254,8 @@ async function run() {
   const options = parseArgs();
   const config = readMinioConfig();
   const client = createS3Client(config);
-  const { state, revision } = await readState();
+  const { state, revision } = await readState(options.projectId);
+  const changes = [];
   const reports = Array.isArray(state.reports) ? state.reports : [];
   const stats = {
     considered: 0,
@@ -282,13 +306,19 @@ async function run() {
     }
 
     if (!options.dryRun && report.storagePath !== objectKey) {
-      report.storagePath = objectKey;
+      if (usePostgresStateStore()) {
+        const { id, projectId, checksum, storagePath } = report;
+        changes.push({ id, projectId, checksum, storagePath, objectKey });
+      } else {
+        report.storagePath = objectKey;
+      }
       stats.updatedState += 1;
     }
   }
 
   if (!options.dryRun && stats.updatedState > 0) {
-    await writeState(state, revision);
+    if (usePostgresStateStore()) await savePostgresPaths(changes);
+    else writeFileState(state, revision);
   }
 
   console.log(

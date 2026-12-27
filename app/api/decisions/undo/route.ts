@@ -1,12 +1,12 @@
-import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, readJsonBody, requireUserSession } from "@/lib/serverRoute";
 import { undoScreeningDecisionForUser } from "@/lib/serverStore";
 
 export async function POST(request: Request) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const body = await readJsonBody(request);
     return jsonOk(
-      await undoScreeningDecisionForUser(userId, {
+      await undoScreeningDecisionForUser(session, {
         projectId: String(body.projectId ?? ""),
         studyId: String(body.studyId ?? ""),
         previousDecisionId: typeof body.previousDecisionId === "string" ? body.previousDecisionId : undefined

@@ -44,13 +44,13 @@ for (const routeFile of routeFiles) {
   }
 
   const source = fs.readFileSync(path.join(process.cwd(), routeFile), "utf8");
-  if (!/\brequireSessionUserId\s*\(/.test(source)) {
+  if (!/\b(?:requireSessionUserId|requireUserSession)\s*\(/.test(source)) {
     missingSessionGuard.push(routeFile);
   }
 }
 
 if (missingSessionGuard.length > 0) {
-  console.error("Sensitive API routes must call requireSessionUserId() or be explicitly allowlisted as public.");
+  console.error("Sensitive API routes must require a session or be explicitly allowlisted as public.");
   console.error("");
   for (const routeFile of missingSessionGuard) {
     console.error(`- ${routeFile}`);

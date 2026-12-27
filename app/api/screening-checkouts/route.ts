@@ -1,12 +1,12 @@
-import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, readJsonBody, requireUserSession } from "@/lib/serverRoute";
 import { updateScreeningCheckoutForUser } from "@/lib/serverStore";
 
 export async function POST(request: Request) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const body = await readJsonBody(request);
     return jsonOk(
-      await updateScreeningCheckoutForUser(userId, {
+      await updateScreeningCheckoutForUser(session, {
         projectId: String(body.projectId ?? ""),
         studyId: String(body.studyId ?? ""),
         reportId: String(body.reportId ?? ""),

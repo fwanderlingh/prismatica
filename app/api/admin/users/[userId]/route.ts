@@ -1,4 +1,4 @@
-import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, readJsonBody, requireSessionUserId, requireUserSession } from "@/lib/serverRoute";
 import { deleteUserByIdFromPostgres, syncUserByIdToPostgres } from "@/lib/postgresUsersSync";
 import { adminDeleteUserForUser, adminSetUserRoleForUser } from "@/lib/serverStore";
 
@@ -20,9 +20,9 @@ export async function DELETE(
   context: { params: Promise<{ userId: string }> }
 ) {
   try {
-    const adminUserId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { userId } = await context.params;
-    const payload = await adminDeleteUserForUser(adminUserId, userId);
+    const payload = await adminDeleteUserForUser(session, userId);
     await deleteUserByIdFromPostgres(userId);
     return jsonOk(payload);
   } catch (error) {

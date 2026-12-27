@@ -536,11 +536,6 @@ exports.__workflowTest = {
               if (action === 'read-screening-state') return plain({
                 state: { ...databaseState, __storageRevision: String(databaseRevision) }, revision: String(databaseRevision)
               });
-              if (action === 'write') {
-                databaseState = plain(payload);
-                databaseRevision += 1;
-                return { updated: true };
-              }
               if (action === 'write-screening-patch') {
                 const mutation = plain(payload);
                 assert.equal(mutation.revision, String(databaseRevision));
@@ -583,8 +578,8 @@ exports.__workflowTest = {
         }
         if (backend === 'postgres') {
           assert.ok(bridgeOperations.filter(action => action === 'read-workspace-state').length >= actions.length);
-          assert.equal(bridgeOperations.filter(action => action === 'write-screening-patch').length, 2, 'full-text reopen and re-vote use atomic incremental persistence');
-          assert.equal(bridgeOperations.filter(action => action === 'write').length, actions.length - 3, 'other mutations retain full-state persistence');
+          assert.equal(bridgeOperations.filter(action => action === 'write-screening-patch').length, actions.length - 1, 'every edit uses atomic incremental persistence');
+          assert.equal(bridgeOperations.filter(action => action === 'write').length, 0, 'workflow changes must never replace the full database');
         }
         results.push(snapshots);
       }

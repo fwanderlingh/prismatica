@@ -1,6 +1,6 @@
 import { EmailDeliveryError } from "./transactionalEmail";
 import { NextResponse } from "next/server";
-import { getSessionUserId } from "./serverAuth";
+import { getSessionUser, getSessionUserId } from "./serverAuth";
 import { ApiError } from "./serverStore";
 import { DatabaseBackupError } from "./databaseBackup";
 import { createContentDisposition } from "./contentDisposition";
@@ -30,6 +30,14 @@ export async function requireSessionUserId() {
     throw new ApiError("Sign in to continue.", 401);
   }
   return userId;
+}
+
+export async function requireUserSession() {
+  const session = await getSessionUser();
+  if (!session) {
+    throw new ApiError("Sign in to continue.", 401);
+  }
+  return session;
 }
 
 export async function readJsonBody(request: Request) {

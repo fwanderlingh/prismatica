@@ -1,11 +1,11 @@
-import { jsonError, jsonOk, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, requireUserSession } from "@/lib/serverRoute";
 import { getReportsForProjectForUser } from "@/lib/serverStore";
 
 export async function GET(_request: Request, context: { params: Promise<{ projectId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId } = await context.params;
-    return jsonOk({ reports: await getReportsForProjectForUser(userId, projectId) });
+    return jsonOk({ reports: await getReportsForProjectForUser(session, projectId) });
   } catch (error) {
     return jsonError(error);
   }

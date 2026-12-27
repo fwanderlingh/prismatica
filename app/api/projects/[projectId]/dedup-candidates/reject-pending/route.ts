@@ -1,11 +1,11 @@
-import { jsonError, jsonOk, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, requireUserSession } from "@/lib/serverRoute";
 import { rejectPendingDedupCandidatesForUser } from "@/lib/serverStore";
 
 export async function POST(_request: Request, context: { params: Promise<{ projectId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId } = await context.params;
-    return jsonOk(await rejectPendingDedupCandidatesForUser(userId, projectId));
+    return jsonOk(await rejectPendingDedupCandidatesForUser(session, projectId));
   } catch (error) {
     return jsonError(error);
   }

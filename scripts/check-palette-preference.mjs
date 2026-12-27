@@ -236,8 +236,8 @@ try {
       requests.push({ url, method: options.method, body });
       return await patch(body);
     },
-    setUsers(update) {
-      const [other, saved] = update([peer, scope.currentUser]);
+    setWorkspace(update) {
+      const { users: [other, saved] } = update({ currentUserId: scope.currentUser.id, users: [peer, scope.currentUser] });
       assert.equal(other, peer, "a profile save leaves other members alone");
       scope.currentUser = saved;
       changed = true;

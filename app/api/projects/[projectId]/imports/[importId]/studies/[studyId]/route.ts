@@ -1,4 +1,4 @@
-import { jsonError, jsonOk, readJsonBody, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, readJsonBody, requireUserSession } from "@/lib/serverRoute";
 import { deleteImportStudyForUser, markImportStudyReviewedForUser, updateImportStudyForUser } from "@/lib/serverStore";
 
 export async function PATCH(
@@ -6,11 +6,11 @@ export async function PATCH(
   context: { params: Promise<{ projectId: string; importId: string; studyId: string }> }
 ) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, importId, studyId } = await context.params;
     const body = await readJsonBody(request);
     return jsonOk(
-      await updateImportStudyForUser(userId, projectId, importId, studyId, {
+      await updateImportStudyForUser(session, projectId, importId, studyId, {
         title: String(body.title ?? ""),
         abstract: String(body.abstract ?? ""),
         authors: Array.isArray(body.authors) ? body.authors.map(String) : String(body.authors ?? ""),
@@ -30,9 +30,9 @@ export async function DELETE(
   context: { params: Promise<{ projectId: string; importId: string; studyId: string }> }
 ) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, importId, studyId } = await context.params;
-    return jsonOk(await deleteImportStudyForUser(userId, projectId, importId, studyId));
+    return jsonOk(await deleteImportStudyForUser(session, projectId, importId, studyId));
   } catch (error) {
     return jsonError(error);
   }
@@ -43,9 +43,9 @@ export async function POST(
   context: { params: Promise<{ projectId: string; importId: string; studyId: string }> }
 ) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId, importId, studyId } = await context.params;
-    return jsonOk(await markImportStudyReviewedForUser(userId, projectId, importId, studyId));
+    return jsonOk(await markImportStudyReviewedForUser(session, projectId, importId, studyId));
   } catch (error) {
     return jsonError(error);
   }

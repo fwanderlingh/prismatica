@@ -1,6 +1,6 @@
 import { notFound, redirect } from "next/navigation";
 import { canAccessProjectRoute } from "@/lib/serverStore";
-import { getSessionUserId } from "@/lib/serverAuth";
+import { getSessionUser } from "@/lib/serverAuth";
 
 type CatchAllPageProps = {
   params: Promise<{ slug?: string[] }>;
@@ -70,12 +70,12 @@ function buildRedirectPath(slug: string[]) {
 }
 
 async function assertProjectRouteAccess(projectId: string, slug: string[]) {
-  const userId = await getSessionUserId();
-  if (!userId) {
+  const session = await getSessionUser();
+  if (!session) {
     redirect(`/sign-in?redirect=${encodeURIComponent(buildRedirectPath(slug))}`);
   }
 
-  if (!(await canAccessProjectRoute(projectId, userId))) {
+  if (!(await canAccessProjectRoute(projectId, session))) {
     notFound();
   }
 }

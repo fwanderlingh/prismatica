@@ -1,4 +1,4 @@
-import { jsonError, jsonOk, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, jsonOk, requireUserSession } from "@/lib/serverRoute";
 import { syncUserByIdToPostgres } from "@/lib/postgresUsersSync";
 import { adminResetPasswordForUser } from "@/lib/serverStore";
 
@@ -7,9 +7,9 @@ export async function POST(
   context: { params: Promise<{ userId: string }> }
 ) {
   try {
-    const adminUserId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { userId } = await context.params;
-    const payload = await adminResetPasswordForUser(adminUserId, userId);
+    const payload = await adminResetPasswordForUser(session, userId);
     await syncUserByIdToPostgres(userId);
     return jsonOk(payload);
   } catch (error) {

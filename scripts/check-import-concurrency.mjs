@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { Client } from 'pg';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
@@ -20,6 +21,7 @@ let originalFetchPublicPdf;
 let databaseBin;
 let databaseStarted = false;
 let postgresState;
+let sql;
 
 try {
   const out = path.join(temp, 'out');
@@ -264,12 +266,17 @@ try {
   const operations = [];
   postgresState.runPostgresStateIo = async (action, mutation) => {
     operations.push(action);
-    if (action === 'read') return structuredClone(dbState);
-    if (action === 'read-import-state') return { state: structuredClone(dbState), revision: String(revision) };
+    if (action === 'read-screening-state' || action === 'read-import-state') {
+      assert.equal(mutation.userId, reviewer.id);
+      assert.equal(mutation.projectId, project.id);
+      if (action === 'read-import-state') assert.equal(mutation.sessionVersion, 'old-session');
+      return { state: structuredClone(dbState), revision: String(revision), sessionVersion: 'old-session' };
+    }
     if (action === 'write-import-batch') {
       assert.ok(!('users' in mutation));
       assert.ok(!('authSettings' in mutation));
       assert.ok(!('reviewSettings' in mutation));
+      assert.equal(mutation.sessionVersion, 'old-session');
       mutationAttempts += 1;
       if (mutationAttempts === 1) {
         dbState.projects[0].title = 'Concurrent PostgreSQL edit';
@@ -283,16 +290,16 @@ try {
       }
       assert.equal(mutation.revision, String(revision), 'retry must use the fresh project snapshot');
       savedMutation = mutation;
-      // A password reset between reading and committing must also survive:
-      // this intentionally does not alter the project revision.
-      dbState.users[1].passwordHash = 'new-postgres-password-hash';
-      dbState.users[1].emailAuth.sessionVersion = 'new-postgres-session';
+      // The import writer must never issue an account update.
       dbState.projects = dbState.projects.map(item => item.id === project.id ? mutation.project : item);
       dbState.imports.unshift(mutation.batch);
       dbState.studies.unshift(...mutation.studies);
       dbState.reports.unshift(...mutation.reports);
       dbState.dedupCandidates = mutation.dedupCandidates;
       dbState.events.unshift(mutation.event);
+      // Simulate a password reset just after the import committed.
+      dbState.users[1].passwordHash = 'new-postgres-password-hash';
+      dbState.users[1].emailAuth.sessionVersion = 'new-postgres-session';
       return { updated: true };
     }
     throw new Error(`Unexpected database operation: ${action}`);
@@ -304,6 +311,8 @@ try {
   assert.equal(savedMutation.project.title, 'Concurrent PostgreSQL edit');
   assert.equal(savedMutation.studies.length, 1, 'the mutation includes only this import’s studies');
   assert.equal(savedMutation.studies[0].importItemId, 2);
+  assert.equal(operations[0], 'read-screening-state');
+  assert.equal(pgPayload.projectScopeId, project.id);
   assert.ok(!operations.includes('write'), 'an import must never issue a full PostgreSQL state write');
   assert.equal(dbState.users[1].passwordHash, 'new-postgres-password-hash');
   assert.equal(dbState.users[1].emailAuth.sessionVersion, 'new-postgres-session');
@@ -317,14 +326,17 @@ try {
     const queries = [];
     const result = await writeImportBatchMutation({ query: async (sql, params) => {
       queries.push({ sql, params });
-      if (locked && sql.startsWith('LOCK TABLE app_users')) throw Object.assign(new Error('Lock conflict'), { code: '55P03' });
-      if (sql.startsWith('SELECT id, is_admin FROM app_users')) return { rows: actor ? [{ id: actor.id, is_admin: actor.isAdmin }] : [] };
+      if (locked && sql.includes('FOR UPDATE NOWAIT')) throw Object.assign(new Error('Lock conflict'), { code: '55P03' });
+      if (sql.includes('FROM app_users') && sql.includes('FOR SHARE')) return {
+        rows: actor ? [{ id: actor.id, is_admin: actor.isAdmin, session_version: actor.emailAuth?.sessionVersion }] : []
+      };
       if (sql.includes('FROM review_projects') && sql.includes('ORDER BY position ASC')) return {
         rows: currentProject ? [{ id: currentProject.id, payload: currentProject }] : []
       };
       if (sql.startsWith('SELECT md5(')) return { rows: [{ revision: currentRevision }] };
       if (/AS position FROM/.test(sql)) return { rows: [{ position: 0 }] };
       if (sql.startsWith('SELECT audit_history_limit')) return { rows: [{ audit_history_limit: 100 }] };
+      if (sql.includes('AS complete')) return { rows: [{ complete: true }] };
       return { rows: [], rowCount: 1 };
     } }, savedMutation);
     return { result, queries };
@@ -338,9 +350,12 @@ try {
   assert.ok(mutatingQueries.some(({ sql }) => /INSERT INTO review_studies/.test(sql)));
   assert.ok(mutatingQueries.every(({ sql }) => !/\b(app_users|auth_settings|review_settings)\b/i.test(sql)), 'incremental import SQL must not write account or application settings tables');
   assert.ok(bridge.queries.every(({ sql }) => !/\bTRUNCATE\b/.test(sql)));
+  assert.ok(bridge.queries.every(({ sql }) => !/\bIN SHARE (ROW EXCLUSIVE )?MODE/.test(sql)));
+  assert.ok(bridge.queries.some(({ sql, params }) => sql.includes('FOR UPDATE NOWAIT') && params[0][0] === project.id));
   for (const scenario of [
     { currentRevision: 'changed-project-revision' },
     { actor: null, status: 401 },
+    { actor: { ...reviewer, emailAuth: { sessionVersion: 'revoked' } }, status: 401 },
     { currentProject: null, status: 403 },
     { currentProject: { ...project, memberIds: [] }, status: 403 },
     { locked: true }
@@ -361,6 +376,9 @@ try {
     databaseStarted = true;
     process.env.DATABASE_URL = `postgresql://import-test@localhost/postgres?host=${encodeURIComponent(temp)}`;
     execFileSync(process.execPath, ['scripts/initialize-postgres.mjs'], { cwd: root });
+    sql = new Client({ connectionString: process.env.DATABASE_URL });
+    await sql.connect();
+    await sql.query("ALTER DATABASE postgres SET lock_timeout = '2s'");
     const scopedFixture = fixture();
     scopedFixture.projects[0].blindMode = true;
     scopedFixture.projects.push(
@@ -407,9 +425,81 @@ try {
     assert.ok(scoped.state.users.every(user => Object.keys(user.emailAuth).length === 0));
     assert.deepEqual((await store.getAppStateForUser(reviewer.id)).decisions.map(item => item.id), ['own-decision'], 'blind review still hides peer decisions');
     assert.equal((await runPostgresStateIo('read-workspace-state', { userId: 'missing', excludedUserIds: [] })).state, null);
+    const importSnapshot = await runPostgresStateIo('read-import-state', { userId: reviewer.id, projectId: project.id });
+    assert.deepEqual(importSnapshot.state.projects.map(item => item.id), [project.id]);
+    assert.deepEqual(importSnapshot.state.studies.map(item => item.id), ['visible-study']);
+    assert.equal((await runPostgresStateIo('read-import-state', { userId: reviewer.id, projectId: 'hidden-project' })).status, 403);
+    // Keep an unrelated project, its audit history and an unchanged confirmed
+    // duplicate locked. A new import must not attempt to rewrite any of them.
+    const isolated = fixture();
+    isolated.projects.push(scopedFixture.projects[1]);
+    isolated.dedupCandidates.push(scopedFixture.dedupCandidates[1]);
+    isolated.events.push(scopedFixture.events[1]);
+    assert.equal((await runPostgresStateIo('write', isolated)).updated, true);
+    const paired = await store.createImportBatchForUser(reviewer.id, project.id, input('pair.bib',
+      [citation('one', 'Shared metadata'), citation('two', 'Shared metadata')].join('\n')));
+    const [pair] = paired.dedupCandidates;
+    await store.updateDedupCandidateForUser(admin.id, pair.id, 'confirmed', pair.recordA.id);
+    const readPair = async () => (await sql.query(
+      'SELECT xmin::text AS version, payload FROM review_dedup_candidates WHERE id = $1', [pair.id]
+    )).rows[0];
+    const confirmed = await readPair();
+    await sql.query(`INSERT INTO review_dedup_candidates (id, position, payload) VALUES ('obsolete', 30, $1)`,
+      [{ ...pair, id: 'obsolete', recordB: { ...pair.recordB, id: 'removed-study' }, status: 'pending' }]);
+    await sql.query(`
+      UPDATE review_settings SET audit_history_limit = 1;
+      INSERT INTO workflow_events (id, position, entity, payload)
+        SELECT 'hidden-extra', 30, entity, payload || '{"id":"hidden-extra"}' FROM workflow_events WHERE id = 'hidden-event';
+    `);
+    await sql.query(`
+      BEGIN;
+      UPDATE review_projects SET title = 'In progress' WHERE id = 'hidden-project';
+      UPDATE workflow_events SET position = 31 WHERE id = 'hidden-extra';
+    `);
+    try {
+      await sql.query('SELECT id FROM review_dedup_candidates WHERE id = $1 FOR UPDATE', [pair.id]);
+      await store.createImportBatchForUser(reviewer.id, project.id, input('independent.bib', citation('new', 'Independent research')));
+    } finally {
+      await sql.query('ROLLBACK');
+    }
+    assert.deepEqual(await readPair(), confirmed, 'unchanged confirmed pairs keep their row versions');
+    assert.equal((await sql.query("SELECT id FROM review_dedup_candidates WHERE id = 'obsolete'")).rowCount, 0);
+    assert.equal((await sql.query("SELECT id FROM review_dedup_candidates WHERE id = 'hidden-candidate'")).rowCount, 1);
+    assert.equal((await sql.query("SELECT id FROM workflow_events WHERE entity = 'hidden-candidate'")).rowCount, 2);
+    assert.equal((await sql.query("SELECT id FROM workflow_events WHERE entity = $1", [project.id])).rowCount, 1);
+    await sql.query(`UPDATE review_dedup_candidates SET payload = payload || '{"score":0}' WHERE id = $1`, [pair.id]);
+    // More than one chunk of incoming candidates, including a changed decision's metadata.
+    const repeated = Array.from({ length: 18 }, (_, i) => citation('many' + i, 'Repeated title'));
+    await store.createImportBatchForUser(reviewer.id, project.id, input('recompute.bib', repeated.join('\n')));
+    const refreshed = await readPair();
+    assert.equal(refreshed.payload.score, pair.score, 'changed candidate metadata is updated');
+    assert.equal(refreshed.payload.status, 'confirmed');
+    assert.equal(refreshed.payload.excludedStudyId, pair.recordA.id);
+    const pairCount = async () => (await sql.query(
+      "SELECT count(*)::int AS n FROM review_dedup_candidates WHERE payload->>'projectId' = $1", [project.id]
+    )).rows[0].n;
+    assert.equal(await pairCount(), 1 + repeated.length * (repeated.length - 1) / 2);
+    // Both errors occur after the new import and its studies have been inserted.
+    // Refuse the whole transaction if an upsert would overwrite another review
+    // or demote a confirmed pair to pending.
+    const fresh = await runPostgresStateIo('read-import-state', { projectId: project.id, userId: reviewer.id });
+    for (const id of ['hidden-candidate', pair.id]) {
+      await assert.rejects(writeImportBatchMutation(sql, {
+        ...savedMutation, revision: fresh.revision, sessionVersion: fresh.sessionVersion,
+        dedupCandidates: [{ ...pair, id, status: 'pending' }]
+      }), /cannot move duplicate pairs or replace review decisions/);
+      assert.equal((await sql.query('SELECT id FROM import_batches WHERE id = $1', [savedMutation.batch.id])).rowCount, 0);
+      assert.equal(await pairCount(), fresh.state.dedupCandidates.length);
+      assert.deepEqual(await readPair(), refreshed);
+    }
+
     assert.equal((await runPostgresStateIo('write', fixture())).updated, true);
     let realAttempts = 0;
     let resetInPostgres;
+    await assert.rejects(store.createImportBatchForUser(reviewer.id, project.id, input('revoked-postgres.bib'), async step => {
+      if (step.label === 'Saving import') resetInPostgres = (await store.adminResetPasswordForUser(admin.id, reviewer.id)).temporaryPassword;
+    }), { status: 401 });
+    assert.equal((await runPostgresStateIo('read')).imports.length, 0, 'a stale session cannot finish a pending import');
     postgresState.runPostgresStateIo = async (action, payload) => {
       if (action === 'write-import-batch' && realAttempts++ === 0) {
         const concurrent = await runPostgresStateIo('read');
@@ -420,9 +510,7 @@ try {
       }
       return runPostgresStateIo(action, payload);
     };
-    await store.createImportBatchForUser(reviewer.id, project.id, input('real-postgres.bib'), async step => {
-      if (step.label === 'Saving import') resetInPostgres = (await store.adminResetPasswordForUser(admin.id, reviewer.id)).temporaryPassword;
-    });
+    await store.createImportBatchForUser(reviewer.id, project.id, input('real-postgres.bib'));
     postgresState.runPostgresStateIo = runPostgresStateIo;
     assert.equal(realAttempts, 2, 'real PostgreSQL rejects the stale revision and accepts a fresh retry');
     const realState = await runPostgresStateIo('read');
@@ -451,6 +539,7 @@ try {
   }
   console.log('Import concurrency checks passed: password/session preservation, unrelated changes, overlapping imports, item IDs, dedup resolution, revoked access, PDFs, and incremental PostgreSQL persistence.');
 } finally {
+  if (sql) await sql.end();
   await postgresState?.closePostgresStatePool();
   Module._resolveFilename = originalResolve;
   if (remotePdf) remotePdf.fetchPublicPdf = originalFetchPublicPdf;

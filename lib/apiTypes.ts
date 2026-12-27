@@ -65,6 +65,8 @@ export type PublicAuthConfigPayload = {
 };
 
 export type AppMutationPayload = AppStatePayload & {
+  /** When set, collection arrays replace only the indicated project. */
+  projectScopeId?: string;
   selectedProjectId?: string;
   createdUserId?: string;
   message?: string;

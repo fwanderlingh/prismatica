@@ -142,7 +142,7 @@ try {
     release(discard) { releases.push(discard); }
   });
   await assert.rejects(() => store.getReportsForProjectForUser(admin.id, 'review-a'), error => {
-    assert.equal(error.message, 'PostgreSQL state operation read failed (database code 42P01).');
+    assert.equal(error.message, 'PostgreSQL state operation read-project-reports failed (database code 42P01).');
     assert.ok(!require('node:util').inspect(error).includes(secret), 'database diagnostics must not be logged with errors');
     return true;
   });

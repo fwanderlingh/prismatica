@@ -1,12 +1,12 @@
-import { jsonError, requireSessionUserId } from "@/lib/serverRoute";
+import { jsonError, requireUserSession } from "@/lib/serverRoute";
 import { getConsensusExtractionCsvForUser } from "@/lib/serverStore";
 import { createContentDisposition } from "@/lib/contentDisposition";
 
 export async function GET(_request: Request, context: { params: Promise<{ projectId: string }> }) {
   try {
-    const userId = await requireSessionUserId();
+    const session = await requireUserSession();
     const { projectId } = await context.params;
-    const exported = await getConsensusExtractionCsvForUser(userId, projectId);
+    const exported = await getConsensusExtractionCsvForUser(session, projectId);
 
     return new Response(exported.csv, {
       headers: {

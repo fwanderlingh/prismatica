@@ -49,9 +49,12 @@ function decodeSession(token: string): SessionPayload | null {
 }
 
 export async function getSessionUserId() {
+  return (await getSessionUser())?.id ?? null;
+}
+
+export async function getSessionUser() {
   const cookieStore = await cookies();
-  const user = await getSessionUserFromToken(cookieStore.get(sessionCookieName)?.value);
-  return user?.id ?? null;
+  return getSessionUserFromToken(cookieStore.get(sessionCookieName)?.value);
 }
 
 export async function getSessionUserFromToken(token: string | undefined) {
@@ -59,7 +62,7 @@ export async function getSessionUserFromToken(token: string | undefined) {
   const session = decodeSession(token);
   if (!session) return null;
   const state = await getUserSessionState(session.userId);
-  return state && state.version === (session.version ?? "") ? { id: session.userId, isAdmin: state.isAdmin } : null;
+  return state && state.version === (session.version ?? "") ? { id: session.userId, ...state } : null;
 }
 
 // Use a one-way key for presence; never store the authentication cookie itself.

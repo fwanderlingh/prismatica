@@ -3,6 +3,7 @@ import { assertEmailConfigured, getEmailConfigurationStatus, sendAccountEmail, t
 import { groupByKey } from "./collectionIndexes";
 import type { LoadProgress } from "./loadProgress";
 import { runPostgresStateIo } from "./postgresState";
+import { getPostgresProjectAccess, getPostgresProjectReports } from "./postgresProjectAccess";
 import fs from "fs";
 import path from "path";
 import { isDeepStrictEqual, promisify } from "util";
@@ -78,8 +79,7 @@ type PersistedState = {
   pendingPdfDeletions?: PdfDeletionJob[];
 };
 
-type StorageSnapshot = Partial<PersistedState> & { __storageRevision?: string };
-const storageRevisions = new WeakMap<PersistedState, string>();
+type StorageSnapshot = Partial<PersistedState>;
 const readOnlyWorkspaceStates = new WeakSet<PersistedState>();
 
 type ScreeningCheckout = {
@@ -310,12 +310,6 @@ function createSeedState(): PersistedState {
   };
 }
 
-function normalizeStorageSnapshot(snapshot: StorageSnapshot, rebuildDerivedState = false): PersistedState {
-  const state = normalizeState(snapshot, rebuildDerivedState);
-  if (snapshot.__storageRevision) storageRevisions.set(state, snapshot.__storageRevision);
-  return state;
-}
-
 function hasUnmaterializedLegacyImports(snapshot: Partial<PersistedState>) {
   return (snapshot.imports ?? []).some(
     (batch) => batch.records > 0 &&
@@ -329,22 +323,16 @@ async function readPostgresState(): Promise<PersistedState> {
     const fallbackState = readStateFromJsonFile(dataFilePath());
     const seededState = fallbackState ? normalizeState(fallbackState) : createSeedState();
     // A concurrent first request may have already initialized this database.
-    const result = await runPostgresStateIo<{ updated: boolean; revision?: string }>("write", {
-      ...seededState, __initializeIfEmpty: true
-    });
+    const result = await runPostgresStateIo<{ updated: boolean }>("seed-if-empty", seededState);
     if (!result.updated) {
       const current = await runPostgresStateIo<StorageSnapshot | null>("read");
-      if (current) return normalizeStorageSnapshot(current);
+      if (current) return normalizeState(current, false);
       throw new ApiError("The workspace could not be initialized. Please try again.", 409);
     }
-    if (result.revision) storageRevisions.set(seededState, result.revision);
     return seededState;
   }
 
-  const needsLegacyImportMigration = hasUnmaterializedLegacyImports(snapshot);
-  const normalized = normalizeStorageSnapshot(snapshot, needsLegacyImportMigration);
-  if (needsLegacyImportMigration) await writeState(normalized);
-  return normalized;
+  return normalizeState(snapshot, false);
 }
 
 // Keep local read-modify-write operations synchronous until the file has been replaced.
@@ -390,7 +378,7 @@ async function initializePostgresAuth() {
   if (!initialized.importLegacy) return;
   const legacy = initialized.snapshot ?? readStateFromJsonFile(dataFilePath());
   if (!legacy) throw new Error("The legacy account store is unavailable.");
-  const result = await runPostgresStateIo<{ updated: boolean }>("write", { ...normalizeState(legacy), __initializeIfEmpty: true });
+  const result = await runPostgresStateIo<{ updated: boolean }>("seed-if-empty", normalizeState(legacy));
   if (!result.updated) {
     const current = await runPostgresStateIo<RegistrationState>("read-registration-state", { excludedUserIds: [...demoUserIds] });
     if (!current.ready) throw new ApiError("Account setup is still in progress. Please try again.", 503);
@@ -413,7 +401,7 @@ function readRegistrationState() {
   return readInitializedAccount(() => runPostgresStateIo<RegistrationState>("read-registration-state", { excludedUserIds: [...demoUserIds] }));
 }
 
-async function readWorkspaceState(userId: string): Promise<PersistedState> {
+async function readWorkspaceState(userId: string, attempts = 3): Promise<PersistedState> {
   if (!usePostgresStateStore()) return readFileState();
   const result = await runPostgresStateIo("read-workspace-state", { userId, excludedUserIds: [...demoUserIds] }) as {
     ready: boolean;
@@ -422,27 +410,86 @@ async function readWorkspaceState(userId: string): Promise<PersistedState> {
   };
   if (!result.ready) return readPostgresState();
   if (!result.state) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
-  if (hasUnmaterializedLegacyImports(result.state)) return readPostgresState();
+  if (hasUnmaterializedLegacyImports(result.state)) {
+    if (!attempts) throw new ApiError("Legacy imports changed during setup. Please try again.", 409);
+    // Materialize each old batch under the same revision check as normal edits.
+    // Always return the committed IDs, including when another request won.
+    const { imports = [], studies = [] } = result.state;
+    const pending = imports.filter(batch => batch.records > 0 &&
+      !studies.some(study => study.projectId === batch.projectId && study.importBatchId === batch.id));
+    for (const projectId of new Set(pending.map(batch => batch.projectId))) {
+      const edit = await beginProjectEdit(userId, projectId);
+      if (edit.legacy) await edit.commit();
+    }
+    return readWorkspaceState(userId, attempts - 1);
+  }
   const state = normalizeState(result.state, false, { formerContributorIds: result.formerContributorIds });
   readOnlyWorkspaceStates.add(state);
   return state;
 }
 
+type ManagementRequest = {
+  kind: "auth-settings" | "review-settings" | "create-user" | "reset-password" | "delete-user" |
+    "create-project" | "delete-project" | "team";
+  userId: string;
+  projectId?: string;
+  targetUserId?: string;
+  memberIds?: string[];
+  email?: string;
+};
+
+async function readManagement(request: ManagementRequest, authenticatedVersion?: string) {
+  const snapshot = await runPostgresStateIo<{
+    state: StorageSnapshot;
+    expected: { users: Record<string, string>; projects: Record<string, string> };
+    sessionVersion: string;
+    userCount: number;
+  }>("read-management-state", request);
+  if (authenticatedVersion !== undefined && snapshot.sessionVersion !== authenticatedVersion) {
+    throw new ApiError("Your session is no longer valid. Sign in again.", 401);
+  }
+  const state = normalizeState(snapshot.state, false, {});
+  readOnlyWorkspaceStates.add(state);
+  return { ...snapshot, state, request };
+}
+
+async function saveManagement(
+  snapshot: Awaited<ReturnType<typeof readManagement>> | undefined,
+  state: PersistedState,
+  changes: {
+    authSettings?: AppAuthSettings;
+    reviewSettings?: AppReviewSettings;
+    user?: StoredUser;
+    project?: ReviewProject;
+    projects?: ReviewProject[];
+    deletedProjectIds?: string[];
+  } = {}
+) {
+  if (!snapshot) {
+    await writeState(state);
+    return state;
+  }
+  const { request, expected, sessionVersion } = snapshot;
+  const result = await runPostgresStateIo<{
+    updated: boolean; status?: number; error?: string;
+    workspace?: { state: StorageSnapshot; formerContributorIds: string[] };
+  }>("write-management", {
+    ...request, ...changes, expected, sessionVersion, excludedUserIds: [...demoUserIds], events: state.events.slice().reverse()
+  });
+  if (!result.updated) {
+    throw new ApiError(result.error ?? "The account or review changed while saving. Refresh the page and try again.", result.status ?? 409);
+  }
+  // Management screens expect all accessible reviews, never the limited preflight data.
+  if (result.workspace) {
+    const { state: workspace, formerContributorIds } = result.workspace;
+    return normalizeState(workspace, false, { formerContributorIds });
+  }
+  return readWorkspaceState(request.userId);
+}
+
 async function writeState(state: PersistedState, replacedPdf?: PdfDeletionJob) {
   if (readOnlyWorkspaceStates.has(state)) throw new Error("Cannot write a read-only workspace snapshot.");
-  if (usePostgresStateStore()) {
-    const result = await runPostgresStateIo<{ updated: boolean; revision?: string }>("write", {
-      ...state,
-      __expectedRevision: storageRevisions.get(state),
-      __replacedPdf: replacedPdf
-    });
-    if (!result.updated) {
-      throw new ApiError("The workspace changed while saving. Refresh the page and try again.", 409);
-    }
-    if (result.revision) storageRevisions.set(state, result.revision);
-    return;
-  }
-
+  if (usePostgresStateStore()) throw new Error("PostgreSQL saves require an explicit transaction.");
   if (replacedPdf) (state.pendingPdfDeletions ??= []).push(replacedPdf);
   writeJsonState(state);
 }
@@ -464,63 +511,135 @@ function changedReviewItems<T extends { id: string }>(before: T[], after: T[]) {
   };
 }
 
+// Routes pass the verified cookie version through to the project snapshot.
+// Server-side callers that only have an account ID bind to the first read.
+type ProjectActor = string | { id: string; version: string };
+
+function projectIdentity(actor: ProjectActor) {
+  return typeof actor === "string" ? { id: actor, version: undefined } : actor;
+}
+
+function readFileProjectState(actor: ProjectActor) {
+  const state = readFileState();
+  const { id, version } = projectIdentity(actor);
+  if (version !== undefined && (getUser(state, id)?.emailAuth?.sessionVersion ?? "") !== version) {
+    throw new ApiError("Your session is no longer valid. Sign in again.", 401);
+  }
+  return state;
+}
+
+// A project snapshot has a restricted team directory. Keep only the original
+// collections that a command can change, and send the database just the delta.
+async function beginProjectEdit(
+  userId: string, projectId: string, mode: "screening" | "project" | "settings" = "project", sessionVersion?: string
+) {
+  const snapshot = await runPostgresStateIo("read-screening-state", {
+    userId, projectId, sessionVersion, excludedUserIds: [...demoUserIds]
+  }) as {
+    state: StorageSnapshot | null;
+    revision: string;
+    sessionVersion?: string;
+    formerContributorIds?: string[];
+    status?: number;
+    error?: string;
+  };
+  if (!snapshot.state) throw new ApiError(snapshot.error ?? "The review is no longer available. Refresh the page to continue.", snapshot.status ?? 404);
+  // A project snapshot has a restricted team directory. Never synthesize a
+  // missing administrator or use this snapshot for a full-state replacement.
+  const state = normalizeState(snapshot.state, false, { formerContributorIds: snapshot.formerContributorIds });
+  readOnlyWorkspaceStates.add(state);
+  const user = getUser(state, userId);
+  const currentVersion = snapshot.sessionVersion ?? user?.emailAuth?.sessionVersion ?? "";
+  if (!user || (sessionVersion !== undefined && currentVersion !== sessionVersion)) {
+    throw new ApiError("Your session is no longer valid. Sign in again.", 401);
+  }
+
+  const legacy = hasUnmaterializedLegacyImports(snapshot.state);
+  const rows = <T extends { projectId?: string }>(items: T[]) => items.filter(item => item.projectId === projectId);
+  const pairs = () => state.dedupCandidates.filter(item => getDedupCandidateProjectId(item) === projectId);
+  const before = structuredClone({
+    project: getProject(state, projectId),
+    studies: rows(state.studies),
+    reports: rows(state.reports),
+    decisions: rows(state.decisions),
+    extractionConsensus: rows(state.extractionConsensus),
+    screeningCheckouts: rows(state.screeningCheckouts),
+    extra: mode === "screening" && !legacy ? undefined : {
+      imports: rows(state.imports), dedupCandidates: pairs(),
+      extractionTemplates: rows(state.extractionTemplates), extractionResponses: rows(state.extractionResponses)
+    }
+  });
+  if (legacy) {
+    // normalizeState creates placeholder studies for old count-only batches.
+    // They were not in PostgreSQL yet, so include them in the insert set.
+    const stored = new Set(snapshot.state.studies?.map(study => study.id));
+    before.studies = before.studies.filter(study => stored.has(study.id));
+    before.project = snapshot.state.projects?.find(project => project.id === projectId);
+    syncDedupCandidatesForProject(state, projectId);
+    resyncProjectWorkflowState(state, requireProjectMember(state, projectId, userId));
+  }
+  const oldEventIds = new Set(state.events.map(event => event.id));
+
+  async function commit(replacedPdf?: PdfDeletionJob) {
+    const project = getProject(state, projectId);
+    const screeningCheckouts = rows(state.screeningCheckouts);
+    const changes = {
+      studies: changedReviewItems(before.studies, rows(state.studies)),
+      reports: changedReviewItems(before.reports, rows(state.reports)),
+      decisions: changedReviewItems(before.decisions, rows(state.decisions)),
+      extractionConsensus: changedReviewItems(before.extractionConsensus, rows(state.extractionConsensus)),
+      ...(before.extra && {
+        imports: changedReviewItems(before.extra.imports, rows(state.imports)),
+        dedupCandidates: changedReviewItems(before.extra.dedupCandidates, pairs()),
+        extractionTemplates: changedReviewItems(before.extra.extractionTemplates, rows(state.extractionTemplates)),
+        extractionResponses: changedReviewItems(before.extra.extractionResponses, rows(state.extractionResponses))
+      })
+    };
+    const result = await runPostgresStateIo<{ updated: boolean; status?: number; error?: string }>("write-screening-patch", {
+      userId, projectId, revision: snapshot.revision, sessionVersion: currentVersion,
+      project: isDeepStrictEqual(before.project, project) ? undefined : project,
+      updateSettings: mode === "settings",
+      changes, screeningCheckouts, checkoutsChanged: !isDeepStrictEqual(before.screeningCheckouts, screeningCheckouts),
+      events: state.events.filter(event => !oldEventIds.has(event.id)).reverse(),
+      replacedPdf
+    });
+    if (result.status) throw new ApiError(result.error ?? "You no longer have access to this review.", result.status);
+    return result.updated;
+  }
+  return { state, version: currentVersion, commit, legacy };
+}
+
+async function saveProjectEdit(edit: Awaited<ReturnType<typeof beginProjectEdit>> | undefined, state: PersistedState, replacedPdf?: PdfDeletionJob) {
+  if (!edit) return writeState(state, replacedPdf);
+  // An upload or export may have external side effects. Never repeat it on conflict.
+  if (!await edit.commit(replacedPdf)) throw new ApiError("The review changed while saving. Refresh the page and try again.", 409);
+}
+
+function projectPayload(state: PersistedState, userId: string, projectId: string): AppMutationPayload {
+  const payload = buildPayload(state, userId);
+  return usePostgresStateStore() ? { ...payload, projectScopeId: projectId } : payload;
+}
+
 async function withReviewMutation(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
-  mutate: (state: PersistedState) => AppMutationPayload
+  mutate: (state: PersistedState, userId: string) => AppMutationPayload
 ): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
   if (!usePostgresStateStore()) {
-    const state = readFileState();
-    const payload = mutate(state);
+    const state = readFileProjectState(actor);
+    const payload = mutate(state, userId);
     await writeState(state);
     return payload;
   }
 
-  let sessionVersion: string | undefined;
+  let sessionVersion = version;
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const snapshot = await runPostgresStateIo("read-screening-state", { projectId }) as {
-      state: StorageSnapshot | null;
-      revision: string;
-    };
-    if (!snapshot.state) throw new ApiError("The review is no longer available. Refresh the page to continue.", 404);
-    const state = normalizeStorageSnapshot(snapshot.state);
-    const user = getUser(state, userId);
-    const currentVersion = user?.emailAuth?.sessionVersion ?? "";
-    if (!user || (sessionVersion !== undefined && currentVersion !== sessionVersion)) {
-      throw new ApiError("Your session is no longer valid. Sign in again.", 401);
-    }
-    sessionVersion ??= currentVersion;
-
     // Recompute the decision and all derived workflow data after any conflict.
-    // Copy only this project's mutable data when calculating the changed rows.
-    const projectItems = <T extends { projectId?: string }>(items: T[]) => items.filter((item) => item.projectId === projectId);
-    const before = structuredClone({
-      project: state.projects.find((project) => project.id === projectId),
-      studies: projectItems(state.studies),
-      reports: projectItems(state.reports),
-      decisions: projectItems(state.decisions),
-      extractionConsensus: projectItems(state.extractionConsensus)
-    });
-    const oldEventIds = new Set(state.events.map((event) => event.id));
-    const payload = mutate(state);
-    const project = state.projects.find((item) => item.id === projectId);
-    const result = await runPostgresStateIo("write-screening-patch", {
-      userId,
-      projectId,
-      revision: snapshot.revision,
-      sessionVersion,
-      project: isDeepStrictEqual(before.project, project) ? undefined : project,
-      changes: {
-        studies: changedReviewItems(before.studies, projectItems(state.studies)),
-        reports: changedReviewItems(before.reports, projectItems(state.reports)),
-        decisions: changedReviewItems(before.decisions, projectItems(state.decisions)),
-        extractionConsensus: changedReviewItems(before.extractionConsensus, projectItems(state.extractionConsensus))
-      },
-      screeningCheckouts: state.screeningCheckouts.filter((checkout) => checkout.projectId === projectId),
-      events: state.events.filter((event) => !oldEventIds.has(event.id)).reverse()
-    }) as { updated: boolean; status?: number; error?: string };
-    if (result.updated) return payload;
-    if (result.status) throw new ApiError(result.error ?? "You no longer have access to this review.", result.status);
+    const edit = await beginProjectEdit(userId, projectId, "screening", sessionVersion);
+    sessionVersion ??= edit.version;
+    const payload = mutate(edit.state, userId);
+    if (await edit.commit()) return { ...payload, projectScopeId: projectId };
   }
   throw new ApiError("The review changed while saving. Please try your choice again.", 409);
 }
@@ -528,17 +647,21 @@ async function withReviewMutation(
 async function persistImportBatchForUser(
   userId: string,
   projectId: string,
-  prepared: { batch: ImportBatch; studies: Study[]; reports: Report[]; fileWarnings: string[] }
+  prepared: { batch: ImportBatch; studies: Study[]; reports: Report[]; fileWarnings: string[] },
+  sessionVersion?: string
 ): Promise<PersistedState> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     const snapshot = usePostgresStateStore()
-      ? await runPostgresStateIo("read-import-state", { projectId }) as { state: Partial<PersistedState> | null; revision: string }
+      ? await runPostgresStateIo<{
+          state: StorageSnapshot | null; revision: string; sessionVersion?: string;
+          formerContributorIds?: string[]; status?: number; error?: string;
+        }>("read-import-state", { projectId, userId, sessionVersion, excludedUserIds: [...demoUserIds] })
       : null;
     if (snapshot && !snapshot.state) {
-      throw new ApiError("The review is no longer available. Refresh the page to continue.", 409);
+      throw new ApiError(snapshot.error ?? "The review is no longer available. Refresh the page to continue.", snapshot.status ?? 409);
     }
     // File mode saves this fresh snapshot synchronously. PostgreSQL verifies its revision on commit.
-    const state = snapshot?.state ? normalizeState(snapshot.state, false) : readFileState();
+    const state = snapshot?.state ? normalizeState(snapshot.state, false, { formerContributorIds: snapshot.formerContributorIds }) : readFileState();
     const currentUser = getUser(state, userId);
     if (!currentUser) {
       throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -580,6 +703,7 @@ async function persistImportBatchForUser(
       userId,
       projectId,
       revision: snapshot.revision,
+      sessionVersion: snapshot.sessionVersion ?? sessionVersion,
       project: updatedProject,
       batch,
       studies,
@@ -597,61 +721,6 @@ async function persistImportBatchForUser(
     // it. Re-read and rebuild import IDs and dedup candidates before retrying.
   }
   throw new ApiError("The review changed while saving this import. Please try again.", 409);
-}
-
-async function persistImportStudyMutation(
-  state: PersistedState,
-  projectId: string,
-  importId: string,
-  studyId: string,
-  refreshDedupCandidates = false
-) {
-  if (!usePostgresStateStore()) {
-    await writeState(state);
-    return;
-  }
-
-  const study = state.studies.find((item) => item.id === studyId && item.projectId === projectId && item.importBatchId === importId);
-  const batch = state.imports.find((item) => item.id === importId && item.projectId === projectId);
-  const project = state.projects.find((item) => item.id === projectId);
-  const event = state.events[0];
-  if (!study || !batch || !project || !event) {
-    throw new Error("Import study persistence data is incomplete.");
-  }
-
-  const result = await runPostgresStateIo<{ updated: boolean }>("write-import-study", {
-    __expectedRevision: storageRevisions.get(state),
-    study,
-    studyPosition: state.studies.findIndex((item) => item.id === study.id) + 1,
-    batch,
-    batchPosition: state.imports.findIndex((item) => item.id === batch.id) + 1,
-    project,
-    reports: state.reports
-      .map((report, index) => ({ report, position: index + 1 }))
-      .filter(({ report }) => report.projectId === projectId && report.studyId === studyId),
-    event,
-    dedupCandidates: refreshDedupCandidates
-      ? state.dedupCandidates.filter((candidate) => getDedupCandidateProjectId(candidate) === projectId)
-      : undefined
-  });
-  if (!result.updated) {
-    throw new ApiError("The review changed while saving. Refresh the page and try again.", 409);
-  }
-}
-
-async function persistDedupDecisions(
-  state: PersistedState,
-  candidates: Array<{ candidate: DedupCandidate; expectedStatus: DedupCandidate["status"] }>,
-  project: ReviewProject,
-  event: WorkflowEvent
-) {
-  if (!usePostgresStateStore()) {
-    await writeState(state);
-    return true;
-  }
-
-  const result = await runPostgresStateIo("write-dedup-decisions", { candidates, project, event, __expectedRevision: storageRevisions.get(state) }) as { updated: boolean };
-  return result.updated;
 }
 
 function assignImportItemIds(studies: Study[]): Study[] {
@@ -1580,22 +1649,26 @@ export async function getAppStateForUser(userId: string): Promise<AppStatePayloa
   return buildPayload(await readWorkspaceState(userId), userId);
 }
 
-export async function canAccessProjectRoute(projectId: string, userId: string | null) {
-  if (!userId) {
-    return false;
-  }
+export async function canAccessProjectRoute(projectId: string, actor: ProjectActor | null) {
+  if (!actor) return false;
+  const { id: userId, version } = projectIdentity(actor);
 
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
-  const project = getProject(state, projectId);
-  if (!project) {
-    return reviewProjects.some((seedProject) => seedProject.id === projectId);
+  const isSeedProject = reviewProjects.some((seedProject) => seedProject.id === projectId);
+  if (usePostgresStateStore()) {
+    const { status } = await getPostgresProjectAccess(userId, projectId, [...demoUserIds], version);
+    return status === 200 || (status === 404 && isSeedProject);
   }
+  const state = readFileState();
   const user = getUser(state, userId);
-  return Boolean(user?.isAdmin || isProjectMember(project, userId));
+  if (!user || (version !== undefined && (user.emailAuth?.sessionVersion ?? "") !== version)) return false;
+  const project = getProject(state, projectId);
+  return project ? Boolean(user.isAdmin || isProjectMember(project, userId)) : isSeedProject;
 }
 
-export async function deleteProjectForUser(userId: string, projectId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function deleteProjectForUser(actor: ProjectActor, projectId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "delete-project", userId, projectId }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -1614,6 +1687,7 @@ export async function deleteProjectForUser(userId: string, projectId: string): P
   const removedStudyIds = new Set(state.studies.filter((study) => study.projectId === projectId).map((study) => study.id));
   const removedReportIds = new Set(state.reports.filter((report) => report.projectId === projectId).map((report) => report.id));
 
+  state.screeningCheckouts = state.screeningCheckouts.filter(item => item.projectId !== projectId);
   state.projects = state.projects.filter((candidate) => candidate.id !== projectId);
   state.imports = state.imports.filter((batch) => batch.projectId !== projectId);
   state.studies = state.studies.filter((study) => study.projectId !== projectId);
@@ -1628,10 +1702,10 @@ export async function deleteProjectForUser(userId: string, projectId: string): P
   );
 
   appendEvent(state, currentUser.name, `Deleted review ${project.title}`, projectId);
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state);
 
   return {
-    ...buildPayload(state, currentUser.id),
+    ...buildPayload(saved, currentUser.id),
     message: `Deleted review ${project.title}.`
   };
 }
@@ -1646,8 +1720,10 @@ export async function getPublicAuthConfig(): Promise<PublicAuthConfigPayload> {
   };
 }
 
-export async function updateAuthSettingsForUser(adminUserIdInput: string, settings: Partial<AppAuthSettings>): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function updateAuthSettingsForUser(actor: ProjectActor, settings: Partial<AppAuthSettings>): Promise<AppMutationPayload> {
+  const { id: adminUserIdInput, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "auth-settings", userId: adminUserIdInput }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const adminUser = requireAdminUser(state, adminUserIdInput);
   if (settings.transactionalEmailEnabled === true) {
     const status = getEmailConfigurationStatus();
@@ -1664,15 +1740,17 @@ export async function updateAuthSettingsForUser(adminUserIdInput: string, settin
   if (previousSettings.transactionalEmailEnabled !== state.authSettings.transactionalEmailEnabled) {
     appendEvent(state, adminUser.name, state.authSettings.transactionalEmailEnabled ? "Enabled transactional email" : "Disabled transactional email", adminUser.id);
   }
-  await writeState(state);
-  return { ...buildPayload(state, adminUser.id), message: "Website authentication settings saved." };
+  const saved = await saveManagement(snapshot, state, { authSettings: state.authSettings });
+  return { ...buildPayload(saved, adminUser.id), message: "Website authentication settings saved." };
 }
 
 export async function updateReviewSettingsForUser(
-  adminUserIdInput: string,
+  actor: ProjectActor,
   settings: Partial<AppReviewSettings>
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: adminUserIdInput, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "review-settings", userId: adminUserIdInput }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const adminUser = requireAdminUser(state, adminUserIdInput);
 
   const previousSettings = normalizeReviewSettings(state.reviewSettings);
@@ -1693,9 +1771,9 @@ export async function updateReviewSettingsForUser(
   if (eventMessage) {
     appendEvent(state, adminUser.name, eventMessage, adminUser.id);
   }
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, { reviewSettings: state.reviewSettings });
   return {
-    ...buildPayload(state, adminUser.id),
+    ...buildPayload(saved, adminUser.id),
     message: reviewSettingsChanged ? "Global review settings saved." : ""
   };
 }
@@ -2022,8 +2100,10 @@ export async function updateCurrentUserForUser(
   return { currentUser: publicUser(user) };
 }
 
-export async function adminResetPasswordForUser(adminUserIdInput: string, targetUserId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function adminResetPasswordForUser(actor: ProjectActor, targetUserId: string): Promise<AppMutationPayload> {
+  const { id: adminUserIdInput, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "reset-password", userId: adminUserIdInput, targetUserId }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const adminUser = requireAdminUser(state, adminUserIdInput);
   const targetUser = getUser(state, targetUserId);
 
@@ -2050,17 +2130,19 @@ export async function adminResetPasswordForUser(adminUserIdInput: string, target
       : candidate
   );
   appendEvent(state, adminUser.name, `Reset password for ${targetUser.name}`, targetUserId);
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, { user: getUser(state, targetUserId) });
 
   return {
-    ...buildPayload(state, adminUser.id),
+    ...buildPayload(saved, adminUser.id),
     message: `Temporary password generated for ${targetUser.name}.`,
     temporaryPassword
   };
 }
 
-export async function adminDeleteUserForUser(adminUserIdInput: string, targetUserId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function adminDeleteUserForUser(actor: ProjectActor, targetUserId: string): Promise<AppMutationPayload> {
+  const { id: adminUserIdInput, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "delete-user", userId: adminUserIdInput, targetUserId }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const adminUser = requireAdminUser(state, adminUserIdInput);
   const targetUser = getUser(state, targetUserId);
 
@@ -2082,6 +2164,7 @@ export async function adminDeleteUserForUser(adminUserIdInput: string, targetUse
       .filter((study) => study.projectId && solelyOwnedProjectIds.has(study.projectId))
       .map((study) => study.id)
   );
+  const affectedProjectIds = new Set<string>();
   const remainingProjects = state.projects
     .filter((project) => !solelyOwnedProjectIds.has(project.id))
     .map((project) => {
@@ -2089,6 +2172,7 @@ export async function adminDeleteUserForUser(adminUserIdInput: string, targetUse
         return project;
       }
 
+      affectedProjectIds.add(project.id);
       const nextMemberIds = project.memberIds.filter((memberId) => memberId !== targetUserId);
       const nextOwnerIds = getProjectOwnerIds(project).filter((ownerId) => ownerId !== targetUserId);
       return {
@@ -2104,6 +2188,7 @@ export async function adminDeleteUserForUser(adminUserIdInput: string, targetUse
 
   state.users = state.users.filter((user) => user.id !== targetUserId);
   state.projects = remainingProjects;
+  state.screeningCheckouts = state.screeningCheckouts.filter(item => item.userId !== targetUserId && !solelyOwnedProjectIds.has(item.projectId));
   state.imports = state.imports.filter((batch) => !solelyOwnedProjectIds.has(batch.projectId));
   state.studies = state.studies.filter((study) => !removedStudyIds.has(study.id));
   state.reports = state.reports.filter((report) => !solelyOwnedProjectIds.has(report.projectId) && !removedStudyIds.has(report.studyId));
@@ -2122,10 +2207,13 @@ export async function adminDeleteUserForUser(adminUserIdInput: string, targetUse
     (candidate) => !solelyOwnedProjectIds.has(candidate.recordA.projectId ?? "") && !solelyOwnedProjectIds.has(candidate.recordB.projectId ?? "")
   );
   appendEvent(state, adminUser.name, `Deleted account ${targetUser.name}`, targetUserId);
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, {
+    deletedProjectIds: [...solelyOwnedProjectIds],
+    projects: remainingProjects.filter(project => affectedProjectIds.has(project.id))
+  });
 
   return {
-    ...buildPayload(state, adminUser.id),
+    ...buildPayload(saved, adminUser.id),
     message: `Deleted account ${targetUser.name}.`
   };
 }
@@ -2168,7 +2256,7 @@ export async function adminSetUserRoleForUser(adminUserIdInput: string, targetUs
 }
 
 export async function adminCreateUserForUser(
-  adminUserIdInput: string,
+  actor: ProjectActor,
   input: {
     name?: string;
     email?: string;
@@ -2177,7 +2265,9 @@ export async function adminCreateUserForUser(
     password?: string;
   }
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: adminUserIdInput, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "create-user", userId: adminUserIdInput, email: input.email }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const adminUser = requireAdminUser(state, adminUserIdInput);
 
   const name = input.name?.trim() ?? "";
@@ -2212,7 +2302,7 @@ export async function adminCreateUserForUser(
     organization,
     title,
     timezone: "Europe/Rome",
-    avatarColor: pickAvatarColor(state.users.length),
+    avatarColor: pickAvatarColor(snapshot?.userCount ?? state.users.length),
     websiteTheme: "system",
     websitePalette: "teal",
     websiteWidth: "limited",
@@ -2223,18 +2313,20 @@ export async function adminCreateUserForUser(
 
   state.users.push(newUser);
   appendEvent(state, adminUser.name, `Created account ${newUser.name}`, newUser.id);
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, { user: newUser });
 
   return {
-    ...buildPayload(state, adminUser.id),
+    ...buildPayload(saved, adminUser.id),
     createdUserId: newUser.id,
     temporaryPassword,
     message: `Created account ${newUser.name}. Temporary password: ${temporaryPassword}`
   };
 }
 
-export async function createProjectForUser(userId: string, input: NewProjectInput): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function createProjectForUser(actor: ProjectActor, input: NewProjectInput): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "create-project", userId, memberIds: input.memberIds }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -2280,16 +2372,18 @@ export async function createProjectForUser(userId: string, input: NewProjectInpu
 
   state.projects.unshift(project);
   appendEvent(state, currentUser.name, "Created review project", project.id);
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, { project });
 
   return {
-    ...buildPayload(state, userId),
+    ...buildPayload(saved, userId),
     selectedProjectId: project.id
   };
 }
 
-export async function updateProjectForUser(userId: string, projectId: string, input: UpdateProjectInput): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function updateProjectForUser(actor: ProjectActor, projectId: string, input: UpdateProjectInput): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "settings", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2333,19 +2427,21 @@ export async function updateProjectForUser(userId: string, projectId: string, in
   );
   resyncProjectWorkflowState(state, requireProjectOwner(state, projectId, userId));
   appendEvent(state, currentUser.name, "Updated project settings", projectId);
-  await writeState(state);
+  await saveProjectEdit(edit, state);
 
-  return buildPayload(state, userId);
+  return projectPayload(state, userId, projectId);
 }
 
 export async function updateProjectMembersForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   memberIds: string[],
   ownerIds: string[],
   eventLabel: string
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: userId, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "team", userId, projectId, memberIds: [...memberIds, ...ownerIds] }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2373,17 +2469,19 @@ export async function updateProjectMembersForUser(
       : candidate
   );
   appendEvent(state, currentUser.name, eventLabel, projectId);
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, { project: getProject(state, projectId) });
 
-  return buildPayload(state, userId);
+  return buildPayload(saved, userId);
 }
 
 export async function inviteUserToProjectForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   input: { name?: string; email?: string; title?: string }
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: userId, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "team", userId, projectId, email: input.email }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2411,7 +2509,7 @@ export async function inviteUserToProjectForUser(
       organization: project.organization,
       title: input.title?.trim() || "Reviewer",
       timezone: "Europe/Rome",
-      avatarColor: pickAvatarColor(state.users.length),
+      avatarColor: pickAvatarColor(snapshot?.userCount ?? state.users.length),
       ...hashPassword(temporaryPassword),
       createdAt: now,
       updatedAt: now
@@ -2436,9 +2534,9 @@ export async function inviteUserToProjectForUser(
     appendEvent(state, currentUser.name, `Invited ${invitedUser.name} to project team`, projectId);
   }
 
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, { project: getProject(state, projectId), user: temporaryPassword ? invitedUser : undefined });
   return {
-    ...buildPayload(state, userId),
+    ...buildPayload(saved, userId),
     createdUserId: temporaryPassword ? invitedUser.id : undefined,
     temporaryPassword,
     message: temporaryPassword
@@ -2447,8 +2545,10 @@ export async function inviteUserToProjectForUser(
   };
 }
 
-export async function removeProjectMemberForUser(userId: string, projectId: string, memberId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function removeProjectMemberForUser(actor: ProjectActor, projectId: string, memberId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const snapshot = usePostgresStateStore() ? await readManagement({ kind: "team", userId, projectId }, version) : undefined;
+  const state = snapshot?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   const project = requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2480,13 +2580,15 @@ export async function removeProjectMemberForUser(userId: string, projectId: stri
       : candidate
   );
   appendEvent(state, currentUser.name, `Removed ${removedUser?.name ?? "user"} from project team`, projectId);
-  await writeState(state);
+  const saved = await saveManagement(snapshot, state, { project: getProject(state, projectId) });
 
-  return buildPayload(state, userId);
+  return buildPayload(saved, userId);
 }
 
-export async function saveExtractionTemplateForUser(userId: string, projectId: string, input: ExtractionTemplateInput): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function saveExtractionTemplateForUser(actor: ProjectActor, projectId: string, input: ExtractionTemplateInput): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectOwner(state, projectId, userId);
   if (!currentUser) {
@@ -2562,12 +2664,14 @@ export async function saveExtractionTemplateForUser(userId: string, projectId: s
     projectId
   );
   refreshProjectWorkflowSummary(state, projectId);
-  await writeState(state);
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
-export async function saveExtractionResponseForUser(userId: string, projectId: string, input: ExtractionResponseInput): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function saveExtractionResponseForUser(actor: ProjectActor, projectId: string, input: ExtractionResponseInput): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   const project = requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2672,12 +2776,14 @@ export async function saveExtractionResponseForUser(userId: string, projectId: s
   );
   appendEvent(state, currentUser.name, `Submitted data extraction for ${report.title}`, report.id);
   refreshProjectWorkflowSummary(state, projectId, [report.id]);
-  await writeState(state);
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
-export async function saveExtractionConsensusForUser(userId: string, projectId: string, input: ExtractionConsensusInput): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function saveExtractionConsensusForUser(actor: ProjectActor, projectId: string, input: ExtractionConsensusInput): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   const project = requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2745,12 +2851,12 @@ export async function saveExtractionConsensusForUser(userId: string, projectId: 
   context.consensusByReportAndTemplate.set(extractionConsensusKey(report.id, template.id), finalizedConsensus);
   appendEvent(state, currentUser.name, `Finalized extraction consensus for ${report.title}`, report.id);
   syncProjectWorkflowCounts(state, projectId, context);
-  await writeState(state);
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
 export async function createImportBatchForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   input: {
     format?: ImportBatch["format"];
@@ -2760,8 +2866,11 @@ export async function createImportBatchForUser(
   },
   onProgress?: (progress: LoadProgress) => void | Promise<void>
 ): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
   await onProgress?.({ label: "Loading review data", detail: "Preparing the review for this import." });
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const initial = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  if (initial?.legacy && !await initial.commit()) throw new ApiError("The review changed during setup. Please try again.", 409);
+  const state = initial?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2801,6 +2910,7 @@ export async function createImportBatchForUser(
     source: sourceName,
     stage: "title_abstract",
     keywords: citation.keywords,
+    comments: [],
     pdfUrl: citation.pdfUrl || undefined,
     rawCitation: citation.rawCitation,
     parserWarnings: citation.warnings
@@ -2842,12 +2952,12 @@ export async function createImportBatchForUser(
     studies: importedStudies,
     reports: state.reports.filter((report) => report.projectId === projectId && importedStudyIds.has(report.studyId)),
     fileWarnings: importFileWarnings
-  });
+  }, initial?.version);
   await onProgress?.({ label: "Preparing updated review", detail: "The import is saved. Preparing the updated citation list." });
   const refreshedBatch = savedState.imports.find((candidate) => candidate.id === batch.id);
 
   return {
-    ...buildPayload(savedState, userId),
+    ...projectPayload(savedState, userId, projectId),
     message:
       refreshedBatch && (refreshedBatch.pdfLinks ?? 0) > 0
         ? `${filename} imported with ${refreshedBatch.pdfsRetrieved ?? 0} of ${refreshedBatch.pdfLinks ?? 0} linked PDFs retrieved.`
@@ -2856,12 +2966,14 @@ export async function createImportBatchForUser(
 }
 
 export async function markImportBatchReviewedForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   importId: string,
   input: { sourceName?: string; filename?: string } = {}
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2901,20 +3013,22 @@ export async function markImportBatchReviewedForUser(
   );
   syncProjectAfterImportChange(state, projectId, `Reviewed parser warnings for ${reviewedFilename}`);
   appendEvent(state, currentUser.name, `Reviewed parser warnings for ${reviewedFilename}`, projectId);
-  await writeState(state);
+  await saveProjectEdit(edit, state);
   return {
-    ...buildPayload(state, userId),
+    ...projectPayload(state, userId, projectId),
     message: `Saved details and marked ${reviewedFilename} reviewed.`
   };
 }
 
 export async function updateImportBatchForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   importId: string,
   input: { sourceName?: string; filename?: string }
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2946,12 +3060,14 @@ export async function updateImportBatchForUser(
 
   syncProjectAfterImportChange(state, projectId, `Updated import ${filename}`);
   appendEvent(state, currentUser.name, `Updated import ${filename}`, projectId);
-  await writeState(state);
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
-export async function deleteImportBatchForUser(userId: string, projectId: string, importId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function deleteImportBatchForUser(actor: ProjectActor, projectId: string, importId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -2971,6 +3087,9 @@ export async function deleteImportBatchForUser(userId: string, projectId: string
   state.imports = state.imports.filter((candidate) => candidate.id !== importId || candidate.projectId !== projectId);
   state.studies = state.studies.filter((study) => study.projectId !== projectId || study.importBatchId !== importId);
   state.reports = state.reports.filter((report) => !removedStudyIds.has(report.studyId));
+  state.extractionResponses = state.extractionResponses.filter(response => !removedStudyIds.has(response.studyId));
+  state.extractionConsensus = state.extractionConsensus.filter(consensus => !removedStudyIds.has(consensus.studyId));
+  state.screeningCheckouts = state.screeningCheckouts.filter(checkout => !removedStudyIds.has(checkout.studyId ?? ""));
   state.decisions = state.decisions.filter((decision) => !removedStudyIds.has(decision.studyId));
   state.dedupCandidates = state.dedupCandidates.filter(
     (candidate) => !removedStudyIds.has(candidate.recordA.id) && !removedStudyIds.has(candidate.recordB.id)
@@ -2978,15 +3097,15 @@ export async function deleteImportBatchForUser(userId: string, projectId: string
 
   syncProjectAfterImportChange(state, projectId, `Deleted import ${batch.filename}`);
   appendEvent(state, currentUser.name, `Deleted import ${batch.filename}`, projectId);
-  await writeState(state);
+  await saveProjectEdit(edit, state);
   return {
-    ...buildPayload(state, userId),
+    ...projectPayload(state, userId, projectId),
     message: `Deleted ${batch.filename} and ${removedStudyIds.size} citation ${removedStudyIds.size === 1 ? "entry" : "entries"}.`
   };
 }
 
 export async function updateStudyCommentForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   studyId: string,
   input: { comment: string }
@@ -2999,7 +3118,7 @@ export async function updateStudyCommentForUser(
     throw new ApiError("Paper comment must be 10,000 characters or fewer.");
   }
 
-  return withReviewMutation(userId, projectId, (state) => {
+  return withReviewMutation(actor, projectId, (state, userId) => {
     const currentUser = getUser(state, userId);
     if (!currentUser) {
       throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -3032,7 +3151,7 @@ export async function updateStudyCommentForUser(
 }
 
 export async function updateImportStudyForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   importId: string,
   studyId: string,
@@ -3046,7 +3165,9 @@ export async function updateImportStudyForUser(
     keywords?: string | string[];
   }
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3107,12 +3228,14 @@ export async function updateImportStudyForUser(
   syncDedupCandidatesForProject(state, projectId);
   syncProjectAfterImportChange(state, projectId, `Updated imported citation in ${batch.filename}`);
   appendEvent(state, currentUser.name, `Updated imported citation in ${batch.filename}`, studyId);
-  await persistImportStudyMutation(state, projectId, importId, studyId, true);
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
-export async function deleteImportStudyForUser(userId: string, projectId: string, importId: string, studyId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function deleteImportStudyForUser(actor: ProjectActor, projectId: string, importId: string, studyId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3129,18 +3252,21 @@ export async function deleteImportStudyForUser(userId: string, projectId: string
   state.reports = state.reports.filter((report) => report.studyId !== studyId);
   state.extractionResponses = state.extractionResponses.filter((response) => response.studyId !== studyId);
   state.extractionConsensus = state.extractionConsensus.filter((consensus) => consensus.studyId !== studyId);
+  state.screeningCheckouts = state.screeningCheckouts.filter(checkout => checkout.studyId !== studyId);
   state.decisions = state.decisions.filter((decision) => decision.studyId !== studyId);
   state.dedupCandidates = state.dedupCandidates.filter((candidate) => candidate.recordA.id !== studyId && candidate.recordB.id !== studyId);
   syncImportBatchAfterStudyChange(state, projectId, importId, batch.parserWarnings > 0 || batch.status === "needs_review");
   syncDedupCandidatesForProject(state, projectId);
   syncProjectAfterImportChange(state, projectId, `Deleted imported citation from ${batch.filename}`);
   appendEvent(state, currentUser.name, `Deleted imported citation from ${batch.filename}`, studyId);
-  await writeState(state);
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
-export async function markImportStudyReviewedForUser(userId: string, projectId: string, importId: string, studyId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function markImportStudyReviewedForUser(actor: ProjectActor, projectId: string, importId: string, studyId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3161,15 +3287,15 @@ export async function markImportStudyReviewedForUser(userId: string, projectId: 
   syncImportBatchAfterStudyChange(state, projectId, importId, true);
   syncProjectAfterImportChange(state, projectId, `Reviewed imported citation in ${batch.filename}`);
   appendEvent(state, currentUser.name, `Reviewed imported citation in ${batch.filename}`, studyId);
-  await persistImportStudyMutation(state, projectId, importId, studyId);
+  await saveProjectEdit(edit, state);
   return {
-    ...buildPayload(state, userId),
+    ...projectPayload(state, userId, projectId),
     message: `Marked "${study.title}" reviewed.`
   };
 }
 
 export async function addScreeningDecisionForUser(
-  userId: string,
+  actor: ProjectActor,
   input: {
     projectId?: string;
     studyId?: string;
@@ -3177,10 +3303,10 @@ export async function addScreeningDecisionForUser(
     note?: string;
   }
 ): Promise<AppMutationPayload> {
-  return withReviewMutation(userId, input.projectId ?? "", (state) => addScreeningDecisionInState(state, userId, input));
+  return withReviewMutation(actor, input.projectId ?? "", (state, userId) => addScreeningDecisionInState(state, userId, input));
 }
 
-function addScreeningDecisionInState(state: PersistedState, userId: Parameters<typeof addScreeningDecisionForUser>[0], input: Parameters<typeof addScreeningDecisionForUser>[1]): AppMutationPayload {
+function addScreeningDecisionInState(state: PersistedState, userId: string, input: Parameters<typeof addScreeningDecisionForUser>[1]): AppMutationPayload {
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -3192,6 +3318,9 @@ function addScreeningDecisionInState(state: PersistedState, userId: Parameters<t
 
   if (!studyId || !["include", "exclude", "maybe"].includes(input.decisionValue ?? "")) {
     throw new ApiError("A title/abstract decision must be include, exclude, or maybe.");
+  }
+  if (!state.studies.some(study => study.id === studyId && study.projectId === projectId)) {
+    throw new ApiError("Citation entry not found.", 404);
   }
   if (getConfirmedDuplicateStudyIds(state, projectId).has(studyId)) {
     throw new ApiError("This citation has been excluded as a duplicate and is no longer in the screening queue.");
@@ -3358,7 +3487,7 @@ function acquireNextTitleAbstractCheckoutForUser(state: PersistedState, project:
 }
 
 export async function updateScreeningCheckoutForUser(
-  userId: string,
+  actor: ProjectActor,
   input: {
     projectId?: string;
     studyId?: string;
@@ -3369,10 +3498,10 @@ export async function updateScreeningCheckoutForUser(
     action?: string;
   }
 ): Promise<AppMutationPayload> {
-  return withReviewMutation(userId, input.projectId ?? "", (state) => updateScreeningCheckoutInState(state, userId, input));
+  return withReviewMutation(actor, input.projectId ?? "", (state, userId) => updateScreeningCheckoutInState(state, userId, input));
 }
 
-function updateScreeningCheckoutInState(state: PersistedState, userId: Parameters<typeof updateScreeningCheckoutForUser>[0], input: Parameters<typeof updateScreeningCheckoutForUser>[1]): AppMutationPayload {
+function updateScreeningCheckoutInState(state: PersistedState, userId: string, input: Parameters<typeof updateScreeningCheckoutForUser>[1]): AppMutationPayload {
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -3616,14 +3745,23 @@ function updateScreeningCheckoutInState(state: PersistedState, userId: Parameter
   return buildPayload(state, userId);
 }
 
-export async function getReportsForProjectForUser(userId: string, projectId: string) {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function getReportsForProjectForUser(actor: ProjectActor, projectId: string, reportId?: string) {
+  const { id: userId, version } = projectIdentity(actor);
+  if (usePostgresStateStore()) {
+    const { status, reports } = await getPostgresProjectReports(userId, projectId, [...demoUserIds], reportId, version);
+    if (status === 401) throw new ApiError("Your session is no longer valid. Sign in again.", 401);
+    if (status !== 200) throw new ApiError("You do not have access to that project.", 403);
+    return reports.map(normalizeReport);
+  }
+  const state = readFileProjectState(actor);
   requireProjectMember(state, projectId, userId);
-  return state.reports.filter((report) => report.projectId === projectId);
+  return state.reports.filter((report) => report.projectId === projectId && (reportId === undefined || report.id === reportId));
 }
 
-export async function getConsensusExtractionCsvForUser(userId: string, projectId: string) {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function getConsensusExtractionCsvForUser(actor: ProjectActor, projectId: string) {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   const project = requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3698,7 +3836,7 @@ export async function getConsensusExtractionCsvForUser(userId: string, projectId
   const csv = toCsv([headers, ...rows]);
   const fileName = `${slugify(project.title) || project.id}-consensus-extraction-${new Date().toISOString().slice(0, 10)}.csv`;
   appendEvent(state, currentUser.name, `Exported consensus extraction CSV (${rows.length} studies)`, projectId);
-  await writeState(state);
+  await saveProjectEdit(edit, state);
 
   return {
     fileName,
@@ -3709,7 +3847,7 @@ export async function getConsensusExtractionCsvForUser(userId: string, projectId
 }
 
 export async function updateReportForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   reportId: string,
   input: {
@@ -3719,10 +3857,10 @@ export async function updateReportForUser(
     note?: string;
   }
 ): Promise<AppMutationPayload> {
-  return withReviewMutation(userId, projectId, (state) => updateReportInState(state, userId, projectId, reportId, input));
+  return withReviewMutation(actor, projectId, (state, userId) => updateReportInState(state, userId, projectId, reportId, input));
 }
 
-function updateReportInState(state: PersistedState, userId: Parameters<typeof updateReportForUser>[0], projectId: Parameters<typeof updateReportForUser>[1], reportId: Parameters<typeof updateReportForUser>[2], input: Parameters<typeof updateReportForUser>[3]): AppMutationPayload {
+function updateReportInState(state: PersistedState, userId: string, projectId: Parameters<typeof updateReportForUser>[1], reportId: Parameters<typeof updateReportForUser>[2], input: Parameters<typeof updateReportForUser>[3]): AppMutationPayload {
   const currentUser = getUser(state, userId);
   const project = requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3874,12 +4012,14 @@ function updateReportInState(state: PersistedState, userId: Parameters<typeof up
 }
 
 export async function uploadReportPdfForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   reportId: string,
   input: { fileName?: string; mimeType?: string; size?: number; contentBase64?: string }
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -3920,9 +4060,9 @@ export async function uploadReportPdfForUser(
     }
   }
   const replaced = pdfDeletionJob(report, pdfDeletionTarget(pdfStorage, dataFilePath()));
-  await writeState(state, replaced);
+  await saveProjectEdit(edit, state, replaced);
   if (replaced) await finishPdfDeletion(replaced);
-  return buildPayload(state, userId);
+  return projectPayload(state, userId, projectId);
 }
 
 async function finishPdfDeletion(job: PdfDeletionJob) {
@@ -4009,11 +4149,9 @@ export async function deleteReportPdfForUser(
   };
 }
 
-export async function getReportPdfForUser(userId: string, projectId: string, reportId: string) {
-  const state = await readWorkspaceState(userId);
-  requireProjectMember(state, projectId, userId);
-  const report = state.reports.find((candidate) => candidate.id === reportId && candidate.projectId === projectId);
-  if (!report) {
+export async function getReportPdfForUser(actor: ProjectActor, projectId: string, reportId: string) {
+  const [report] = await getReportsForProjectForUser(actor, projectId, reportId);
+  if (!report || report.id !== reportId || report.projectId !== projectId) {
     throw new ApiError("Report not found.", 404);
   }
   const storedPdf = await pdfStorage.readPdf({ report, projectId, reportId });
@@ -4028,8 +4166,10 @@ export async function getReportPdfForUser(userId: string, projectId: string, rep
   };
 }
 
-export async function validateReportPdfForUser(userId: string, projectId: string, reportId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function validateReportPdfForUser(actor: ProjectActor, projectId: string, reportId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   requireProjectMember(state, projectId, userId);
   if (!currentUser) {
@@ -4058,18 +4198,18 @@ export async function validateReportPdfForUser(userId: string, projectId: string
   );
 
   appendEvent(state, currentUser.name, "Accepted uploaded PDF", reportId);
-  await writeState(state);
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
 export async function undoScreeningDecisionForUser(
-  userId: string,
+  actor: ProjectActor,
   input: { projectId?: string; studyId?: string; previousDecisionId?: string }
 ): Promise<AppMutationPayload> {
-  return withReviewMutation(userId, input.projectId ?? "", (state) => undoScreeningDecisionInState(state, userId, input));
+  return withReviewMutation(actor, input.projectId ?? "", (state, userId) => undoScreeningDecisionInState(state, userId, input));
 }
 
-function undoScreeningDecisionInState(state: PersistedState, userId: Parameters<typeof undoScreeningDecisionForUser>[0], input: Parameters<typeof undoScreeningDecisionForUser>[1]): AppMutationPayload {
+function undoScreeningDecisionInState(state: PersistedState, userId: string, input: Parameters<typeof undoScreeningDecisionForUser>[1]): AppMutationPayload {
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4123,11 +4263,11 @@ function undoScreeningDecisionInState(state: PersistedState, userId: Parameters<
   return buildPayload(state, userId);
 }
 
-export async function reopenTitleAbstractDecisionForUser(userId: string, projectId: string, studyId: string): Promise<AppMutationPayload> {
-  return withReviewMutation(userId, projectId, (state) => reopenTitleAbstractDecisionInState(state, userId, projectId, studyId));
+export async function reopenTitleAbstractDecisionForUser(actor: ProjectActor, projectId: string, studyId: string): Promise<AppMutationPayload> {
+  return withReviewMutation(actor, projectId, (state, userId) => reopenTitleAbstractDecisionInState(state, userId, projectId, studyId));
 }
 
-function reopenTitleAbstractDecisionInState(state: PersistedState, userId: Parameters<typeof reopenTitleAbstractDecisionForUser>[0], projectId: Parameters<typeof reopenTitleAbstractDecisionForUser>[1], studyId: Parameters<typeof reopenTitleAbstractDecisionForUser>[2]): AppMutationPayload {
+function reopenTitleAbstractDecisionInState(state: PersistedState, userId: string, projectId: Parameters<typeof reopenTitleAbstractDecisionForUser>[1], studyId: Parameters<typeof reopenTitleAbstractDecisionForUser>[2]): AppMutationPayload {
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4175,12 +4315,12 @@ function reopenTitleAbstractDecisionInState(state: PersistedState, userId: Param
 }
 
 export async function correctFullTextExclusionReasonForUser(
-  userId: string,
+  actor: ProjectActor,
   projectId: string,
   reportId: string,
   exclusionReasonId: string
 ): Promise<AppMutationPayload> {
-  return withReviewMutation(userId, projectId, (state) => {
+  return withReviewMutation(actor, projectId, (state, userId) => {
     const currentUser = getUser(state, userId);
     if (!currentUser) {
       throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4240,11 +4380,11 @@ export async function correctFullTextExclusionReasonForUser(
   });
 }
 
-export async function reopenFullTextDecisionForUser(userId: string, projectId: string, reportId: string): Promise<AppMutationPayload> {
-  return withReviewMutation(userId, projectId, (state) => reopenFullTextDecisionInState(state, userId, projectId, reportId));
+export async function reopenFullTextDecisionForUser(actor: ProjectActor, projectId: string, reportId: string): Promise<AppMutationPayload> {
+  return withReviewMutation(actor, projectId, (state, userId) => reopenFullTextDecisionInState(state, userId, projectId, reportId));
 }
 
-function reopenFullTextDecisionInState(state: PersistedState, userId: Parameters<typeof reopenFullTextDecisionForUser>[0], projectId: Parameters<typeof reopenFullTextDecisionForUser>[1], reportId: Parameters<typeof reopenFullTextDecisionForUser>[2]): AppMutationPayload {
+function reopenFullTextDecisionInState(state: PersistedState, userId: string, projectId: Parameters<typeof reopenFullTextDecisionForUser>[1], reportId: Parameters<typeof reopenFullTextDecisionForUser>[2]): AppMutationPayload {
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4295,8 +4435,10 @@ function reopenFullTextDecisionInState(state: PersistedState, userId: Parameters
   };
 }
 
-export async function reopenExtractionResponseForUser(userId: string, projectId: string, reportId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function reopenExtractionResponseForUser(actor: ProjectActor, projectId: string, reportId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4349,20 +4491,26 @@ export async function reopenExtractionResponseForUser(userId: string, projectId:
 
   appendEvent(state, currentUser.name, "Returned extraction to queue", reportId);
   refreshProjectWorkflowSummary(state, projectId, [reportId]);
-  await writeState(state);
+  await saveProjectEdit(edit, state);
   return {
-    ...buildPayload(state, userId),
+    ...projectPayload(state, userId, projectId),
     message: "Extraction returned to the queue."
   };
 }
 
 export async function updateDedupCandidateForUser(
-  userId: string,
+  actor: ProjectActor,
   candidateId: string,
   status: DedupCandidate["status"],
   excludedStudyId?: string
 ): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+  const { id: userId, version } = projectIdentity(actor);
+  const candidateProjectId = usePostgresStateStore()
+    ? await runPostgresStateIo<string | null>("read-candidate-project", { candidateId })
+    : undefined;
+  if (candidateProjectId === null) throw new ApiError("Duplicate candidate not found.", 404);
+  const edit = candidateProjectId !== undefined ? await beginProjectEdit(userId, candidateProjectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4412,13 +4560,8 @@ export async function updateDedupCandidateForUser(
     candidateId,
     currentUser.id
   );
-  const updatedCandidate = state.dedupCandidates.find((candidate) => candidate.id === candidateId);
-  const event = state.events[0];
-  const updatedProject = state.projects.find((candidate) => candidate.id === project.id);
-  if (!updatedCandidate || !updatedProject || !event || !await persistDedupDecisions(state, [{ candidate: updatedCandidate, expectedStatus: existingCandidate.status }], updatedProject, event)) {
-    throw new ApiError("This duplicate pair was already decided by another reviewer. The latest state has been refreshed.", 409);
-  }
-  return buildPayload(state, userId);
+  await saveProjectEdit(edit, state);
+  return projectPayload(state, userId, projectId);
 }
 
 function getDedupCandidateStatusEventLabel(status: DedupCandidate["status"]) {
@@ -4431,8 +4574,10 @@ function getDedupCandidateStatusEventLabel(status: DedupCandidate["status"]) {
   return "Reopened duplicate candidate";
 }
 
-export async function rejectPendingDedupCandidatesForUser(userId: string, projectId: string): Promise<AppMutationPayload> {
-  const state = usePostgresStateStore() ? await readPostgresState() : readFileState();
+export async function rejectPendingDedupCandidatesForUser(actor: ProjectActor, projectId: string): Promise<AppMutationPayload> {
+  const { id: userId, version } = projectIdentity(actor);
+  const edit = usePostgresStateStore() ? await beginProjectEdit(userId, projectId, "project", version) : undefined;
+  const state = edit?.state ?? readFileProjectState(actor);
   const currentUser = getUser(state, userId);
   if (!currentUser) {
     throw new ApiError("Your session is no longer valid. Sign in again.", 401);
@@ -4445,7 +4590,7 @@ export async function rejectPendingDedupCandidatesForUser(userId: string, projec
 
   if (pendingCandidates.length === 0) {
     return {
-      ...buildPayload(state, userId),
+      ...projectPayload(state, userId, projectId),
       message: "No pending duplicate pairs to include."
     };
   }
@@ -4464,19 +4609,9 @@ export async function rejectPendingDedupCandidatesForUser(userId: string, projec
     projectId,
     currentUser.id
   );
-  const event = state.events[0];
-  const changedCandidates = state.dedupCandidates.filter((candidate) => pendingCandidateIds.has(candidate.id));
-  const updatedProject = state.projects.find((candidate) => candidate.id === project.id);
-  if (!event || !await persistDedupDecisions(
-    state,
-    changedCandidates.map((candidate) => ({ candidate, expectedStatus: "pending" })),
-    updatedProject ?? project,
-    event
-  )) {
-    throw new ApiError("Some duplicate pairs were already decided by another reviewer. The latest state has been refreshed.", 409);
-  }
+  await saveProjectEdit(edit, state);
   return {
-    ...buildPayload(state, userId),
+    ...projectPayload(state, userId, projectId),
     message: `Included both citations for ${pendingCandidates.length} duplicate ${pendingCandidates.length === 1 ? "pair" : "pairs"}.`
   };
 }

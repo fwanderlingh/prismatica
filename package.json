@@ -18,6 +18,8 @@
     "check:palette": "node scripts/check-palette-preference.mjs",
     "check:profile": "node scripts/check-profile-persistence.mjs",
     "check:workspace": "node scripts/check-workspace-privacy.mjs && node scripts/check-workspace-recovery.mjs",
+    "check:project-access": "node scripts/check-project-access.mjs",
+    "check:targeted-mutations": "node scripts/check-targeted-mutations.mjs",
     "check:progress": "node scripts/check-load-progress.mjs",
     "check:screening-progress": "node scripts/check-screening-progress.mjs",
     "check:screening-postpone": "node scripts/check-screening-postpone.mjs",

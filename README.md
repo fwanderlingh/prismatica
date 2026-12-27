@@ -187,7 +187,8 @@ Core modules:
 
 - `lib/serverStore.ts`: persistence, business logic, and workflow mutations
 - `lib/postgresState.ts` manages the asynchronous PostgreSQL connection pool for state operations.
-- `lib/postgresQueries.mjs` contains queries and transactions shared by the app, MinIO backfill and the standalone `scripts/postgres-state-io.mjs` command.
+- `lib/postgresQueries.mjs` contains the review queries and transactions shared by the app and the standalone `scripts/postgres-state-io.mjs` command.
+- `lib/postgresManagement.mjs` handles account, settings, project and team changes.
 - `lib/postgresUsersSync.ts`: incremental PostgreSQL sync for users and auth/checkout settings
 - `lib/serverAuth.ts`: session and cookie handling
 - `lib/serverRoute.ts`: route helpers (auth, JSON, file responses)
@@ -230,6 +231,8 @@ npm run start:prod   # Production server bound to 127.0.0.1:3000
 npm run check        # TypeScript and API authentication checks
 npm run db:init      # Apply pending PostgreSQL migrations using the exported server settings
 npm run check:schema # Check startup migrations and request handling on a temporary database
+npm run check:project-access # Check project permissions and isolated screening writes in PostgreSQL
+npm run check:targeted-mutations # Check row-level writes, concurrent edits and rollback
 npm run check:navigation # Navigation, keyboard, and responsive layout checks
 npm run check:screening-progress # Minimum-vote screening completion checks
 ```
@@ -413,6 +416,12 @@ npm run backfill:pdfs:minio
 
 The backfill verifies each PDF checksum before upload and updates report `storagePath` values to the MinIO object key. It works with either JSON state or `PRISMATICA_STORAGE_MODE=postgres`.
 
+In PostgreSQL mode, run the backfill after the normal startup migrations.
+It reads attachment metadata and releases the database connection during upload.
+It saves a path only if the project, report, checksum and previous path still
+match. If a PDF changes during transfer, the script reports the conflict and
+keeps successful updates. Rerun it to check the remaining attachments.
+
 ### Users And Preferences: PostgreSQL Migration (Incremental)
 
 If you are rebuilding review data from scratch, you can migrate only accounts and auth preferences first.
@@ -452,9 +461,9 @@ When enabled (and `DATABASE_URL` is set), these mutations sync to PostgreSQL aut
 
 Note: when `PRISMATICA_STORAGE_MODE=postgres` is enabled, full review state is persisted in PostgreSQL relational tables; `PRISMATICA_USERS_SYNC_POSTGRES` is only needed for the legacy JSON-primary transition mode.
 
-Screening and full-text decisions update only changed records in a transaction, including
+Screening and full-text decisions update changed records in a transaction, including
 workflow summaries, reviewer reservations, and audit events. Concurrent changes trigger
-a fresh calculation before retrying; stale full-state saves are rejected. Run
+a fresh calculation before retrying. Run
 `npm run check:decisions` to verify persistence and concurrency behavior.
 
 Schema file:
@@ -508,7 +517,8 @@ separately for the existing profile, PDF cleanup, maintenance, presence and visi
 counter pools when running multiple application processes.
 
 The pool uses the existing `DATABASE_URL`. Deploy with `npm run build` and
-`npm run start` as usual. This change requires no additional migration or service.
+`npm run start` as usual. The first start applies `db/project_access.sql`
+automatically. Allow time for PostgreSQL to build the project and audit indexes.
 Run `npm run check:workspace` with PostgreSQL tools installed to verify connection
 reuse, simultaneous first logins, rollback and session checks during a blocked
 workspace read in a disposable cluster.
@@ -532,9 +542,35 @@ Behavior:
   individual accounts. A one-time import from an existing JSON file or
   legacy database snapshot can still load the full state.
 - The workspace contains accessible reviews (all reviews for administrators)
-  and excludes other users' password hashes and account tokens. Some review
-  mutations still read or write the full state. Keep application logs and
-  backups private and omit sensitive details from support requests.
+  and excludes other users' password hashes and account tokens. Keep application
+  logs and backups private and omit sensitive details from support requests.
+- PostgreSQL application saves use targeted transactions. A first-time import
+  into an empty database can insert a full snapshot. The standalone maintenance
+  command's explicit `write` operation still replaces existing state.
+
+### Project access and screening
+
+The browser loads all accessible reviews on the initial `GET /api/app-state`.
+PostgreSQL then checks project access for review pages, report listings,
+PDF downloads and screening requests. PDF downloads look up the report by both
+project ID and report ID and confirm that the study belongs to that review
+before opening the file in local storage or MinIO.
+
+PostgreSQL checkouts, screening decisions, corrections, paper comments,
+project settings, imports, duplicate decisions, extraction edits, PDF uploads
+and validation return a single review with `projectScopeId`. Clients must keep
+the other reviews in their workspace. Account and team management, project
+creation and deletion, and site settings still return the accessible workspace.
+The JSON backend continues to save its single file and return full responses.
+
+Run `npm run check:targeted-mutations` to check that unrelated rows retain
+their versions, stale changes are rejected, and an error rolls back dependent
+writes. The test uses disposable PostgreSQL data and a simulated object store.
+
+The maintenance CLI's `read-screening-state` operation now requires both
+`userId` and `projectId`. Run `npm run check:project-access` with PostgreSQL
+tools installed to exercise permissions, concurrent edits and revocation
+in a temporary database.
 
 
 ## Network Access Patterns

@@ -21,7 +21,7 @@ type ReviewCheckoutOptions = {
   userId: string | null;
   target: ReviewCheckoutTarget | null;
   checkoutWindowMinutes: number;
-  acquire: (request: ReviewCheckoutRequest) => Promise<AppMutationPayload>;
+  acquire: (request: ReviewCheckoutRequest) => Promise<AppMutationPayload | null>;
   onAcquired: (payload: AppMutationPayload) => void;
   onStart?: () => void;
   onError?: (error: unknown) => void;
@@ -65,7 +65,7 @@ export function useReviewCheckout({
       isPending = true;
       try {
         const payload = await callbacks.current.acquire({ ...requestBody, action: "acquire" });
-        if (!isCancelled) callbacks.current.onAcquired(payload);
+        if (!isCancelled && payload) callbacks.current.onAcquired(payload);
       } catch (error) {
         if (!isCancelled) callbacks.current.onError?.(error);
       } finally {
